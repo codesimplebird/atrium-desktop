@@ -24,3 +24,27 @@ if(ATRIUM_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+# MSVC links its AddressSanitizer runtime as a DLL but leaves it in the compiler's
+# own bin directory, so Atrium.exe and every test fail at start with 0xc0000135
+# unless MSVC happens to be on PATH. Put it next to the binaries they run from.
+if(ATRIUM_ASAN)
+    set(_atrium_asan_name "clang_rt.asan_dynamic-x86_64.dll")
+    get_filename_component(_atrium_msvc_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(_atrium_asan_dll "${_atrium_msvc_bin}/${_atrium_asan_name}")
+    if(EXISTS "${_atrium_asan_dll}")
+        add_custom_target(asan_runtime ALL)
+        set(_atrium_asan_dirs "${CMAKE_BINARY_DIR}")
+        if(ATRIUM_BUILD_TESTS)
+            list(APPEND _atrium_asan_dirs "${CMAKE_BINARY_DIR}/tests")
+        endif()
+        foreach(_atrium_asan_dir IN LISTS _atrium_asan_dirs)
+            add_custom_command(TARGET asan_runtime POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_atrium_asan_dir}"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_atrium_asan_dll}" "${_atrium_asan_dir}/${_atrium_asan_name}"
+                COMMENT "Copying the AddressSanitizer runtime into ${_atrium_asan_dir}")
+        endforeach()
+    else()
+        message(WARNING "ATRIUM_ASAN is on but ${_atrium_asan_dll} is missing: install the 'C++ AddressSanitizer' component")
+    endif()
+endif()
