@@ -367,6 +367,9 @@ private:
     std::unique_ptr<Surface> tooltip_;
     std::wstring tooltipText_;
     D2D1_SIZE_F tooltipSize_{};
+    // One format for every tooltip, so UiTextLayout's cache hits across hovers.
+    winrt::com_ptr<IDWriteTextFormat> tooltipFormat_;
+    int tooltipFormatPx_ = 0;
     float tooltipTailX_ = 0;
     Settings settings_;
     std::vector<TaskItem> items_;

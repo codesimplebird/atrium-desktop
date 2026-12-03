@@ -138,11 +138,10 @@ void Canvas::Gradient(D2D1_RECT_F r, float radius, D2D1_COLOR_F a, D2D1_COLOR_F 
 void Canvas::Crescent(float cx, float cy, float radius, float dx, float dy, float cut, D2D1_COLOR_F c)
 {
     const float r = radius * scale;
-    if (r <= 0.001f)
+    ID2D1Factory* factory = Factory();
+    if (r <= 0.001f || !factory)
         return;
-    winrt::com_ptr<ID2D1Factory> f;
-    d2d_->GetFactory(f.put());
-    ID2D1PathGeometry* path = Geometries().Crescent(f.get(), dx / radius, dy / radius, cut / radius);
+    ID2D1PathGeometry* path = Geometries().Crescent(factory, dx / radius, dy / radius, cut / radius);
     if (!path)
         return;
     D2D1_MATRIX_3X2_F previous;
@@ -165,10 +164,11 @@ void Canvas::Polygon(std::span<const D2D1_POINT_2F> points, D2D1_COLOR_F c, floa
     }
     D2D1_COLOR_F unused;
     c = InkAt(bounds, c, unused);
-    winrt::com_ptr<ID2D1Factory> f;
-    d2d_->GetFactory(f.put());
+    ID2D1Factory* f = Factory();
+    if (!f)
+        return;
     winrt::com_ptr<ID2D1PathGeometry> owned;
-    ID2D1PathGeometry* path = Geometries().Polygon(f.get(), points, scale);
+    ID2D1PathGeometry* path = Geometries().Polygon(f, points, scale);
     if (!path) {
         winrt::com_ptr<ID2D1GeometrySink> sink;
         if (!f || FAILED(f->CreatePathGeometry(owned.put())) || FAILED(owned->Open(sink.put())))
@@ -194,9 +194,10 @@ void Canvas::Arc(float cx, float cy, float radius, float a0, float a1, D2D1_COLO
         return;
     D2D1_COLOR_F unused;
     c = InkAt(D2D1::RectF(cx - radius, cy - radius, cx + radius, cy + radius), c, unused);
-    winrt::com_ptr<ID2D1Factory> f;
-    d2d_->GetFactory(f.put());
-    ID2D1PathGeometry* g = Geometries().Arc(f.get(), a1 - a0);
+    ID2D1Factory* factory = Factory();
+    if (!factory)
+        return;
+    ID2D1PathGeometry* g = Geometries().Arc(factory, a1 - a0);
     if (!g)
         return;
     D2D1_MATRIX_3X2_F previous;

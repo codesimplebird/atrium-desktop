@@ -724,14 +724,20 @@ void Bar::ShowTooltip()
     }
     const int margin = Px(8, scale_);
     const float maxTextW = std::min(320.f, float(mi.rcWork.right - mi.rcWork.left - 2 * margin) / scale_ - 2 * kTooltipPadX);
-    winrt::com_ptr<IDWriteTextFormat> format;
     winrt::com_ptr<IDWriteTextLayout> layout;
     // UiTextFormat/UiTextLayout take physical pixels: the tooltip's size is
     // DIP, so measure at the monitor's scale and divide the metrics back.
-    if (FAILED(UiTextFormat(dwrite_.get(), kTooltipFont * scale_, DWRITE_FONT_WEIGHT_MEDIUM, format.put())))
-        return;
-    format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    if (FAILED(UiTextLayout(dwrite_.get(), text, format.get(), maxTextW * scale_, 1000 * scale_, layout.put())))
+    // The format is reused so the layout cache can hit across hovers; it is
+    // rebuilt only when the monitor's scale changes.
+    const int formatPx = int(std::lround(kTooltipFont * scale_ * 8.f));
+    if (!tooltipFormat_ || tooltipFormatPx_ != formatPx) {
+        tooltipFormat_ = nullptr;
+        if (FAILED(UiTextFormat(dwrite_.get(), float(formatPx) / 8.f, DWRITE_FONT_WEIGHT_MEDIUM, tooltipFormat_.put())))
+            return;
+        tooltipFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        tooltipFormatPx_ = formatPx;
+    }
+    if (FAILED(UiTextLayout(dwrite_.get(), text, tooltipFormat_.get(), maxTextW * scale_, 1000 * scale_, layout.put())))
         return;
     DWRITE_TEXT_METRICS metrics{};
     layout->GetMetrics(&metrics);

@@ -222,4 +222,49 @@ TEST(RenderCacheTest, RoundStrokeReleasesThePreviousFactory)
     EXPECT_EQ(factory->Release(), 1u) << "no leaked COM reference keeps the previous D2D factory alive";
 }
 
+// A lost device arrives with a new D2D factory: nothing may be reused from the
+// old one, and drawing must keep working on the fresh device.
+TEST(RenderCacheTest, GeometryCachesRebuildWhenTheFactoryChanges)
+{
+    WarpDevice warp;
+    if (!warp.Create())
+        GTEST_SKIP() << "WARP D3D11/D2D device unavailable";
+    CanvasGeometries geo;
+    const auto first = reinterpret_cast<uintptr_t>(geo.Arc(warp.factory.get(), 90.f));
+    ASSERT_NE(first, 0u);
+
+    winrt::com_ptr<ID2D1Factory1> other;
+    ASSERT_TRUE(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, other.put())));
+    const auto second = reinterpret_cast<uintptr_t>(geo.Arc(other.get(), 90.f));
+    ASSERT_NE(second, 0u) << "a path is built again for the new factory";
+    EXPECT_NE(first, second) << "the old factory's path is not reused";
+    EXPECT_EQ(geo.factory.get(), other.get()) << "the cache follows the current factory";
+}
+
+TEST(RenderCacheTest, ExtrasPainterRebuildsAcrossDevices)
+{
+    WarpDevice first;
+    WarpDevice second;
+    if (!first.Create() || !second.Create())
+        GTEST_SKIP() << "WARP D3D11/D2D device unavailable";
+    winrt::com_ptr<ID2D1SolidColorBrush> brush;
+    ASSERT_TRUE(SUCCEEDED(first.d2d->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), brush.put())));
+    const MusicBars bars;
+    BarExtrasPainter extras;
+    const D2D1_RECT_F r = D2D1::RectF(8, 8, 40, 40);
+    first.d2d->BeginDraw();
+    EXPECT_TRUE(extras.Draw(L"#launchpad", first.d2d.as<ID2D1DeviceContext2>().get(), r, brush.get(), D2D1::ColorF(1, 1, 1, 1), 1.f, bars));
+    EXPECT_TRUE(extras.Draw(L"#stacks", first.d2d.as<ID2D1DeviceContext2>().get(), r, brush.get(), D2D1::ColorF(1, 1, 1, 1), 1.f, bars));
+    EXPECT_TRUE(SUCCEEDED(first.d2d->EndDraw()));
+
+    winrt::com_ptr<ID2D1SolidColorBrush> otherBrush;
+    ASSERT_TRUE(SUCCEEDED(second.d2d->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), otherBrush.put())));
+    second.d2d->BeginDraw();
+    EXPECT_TRUE(extras.Draw(L"#launchpad", second.d2d.as<ID2D1DeviceContext2>().get(), r, otherBrush.get(), D2D1::ColorF(1, 1, 1, 1), 1.f, bars))
+        << "the launchpad glyph is rebuilt for the new factory";
+    EXPECT_TRUE(extras.Draw(L"#stacks", second.d2d.as<ID2D1DeviceContext2>().get(), r, otherBrush.get(), D2D1::ColorF(1, 1, 1, 1), 1.f, bars))
+        << "the folder glyph is rebuilt for the new factory";
+    EXPECT_TRUE(SUCCEEDED(second.d2d->EndDraw()));
+}
+
 } // namespace

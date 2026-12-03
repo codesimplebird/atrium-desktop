@@ -664,6 +664,8 @@ void Surface::ResetDevice()
 
 CanvasGeometries& Canvas::Geometries() { return s_.shared_->geometries; }
 
+ID2D1Factory* Canvas::Factory() { return s_.shared_ ? s_.shared_->d2dFactory.get() : nullptr; }
+
 // A lost frame is drawn again on the fresh device at once: nothing else may ask for one, and the
 // window would show only its glass. A device that keeps failing is not retried in a loop.
 void Surface::RetryFrame()
