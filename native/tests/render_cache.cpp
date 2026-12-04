@@ -230,14 +230,17 @@ TEST(RenderCacheTest, GeometryCachesRebuildWhenTheFactoryChanges)
     if (!warp.Create())
         GTEST_SKIP() << "WARP D3D11/D2D device unavailable";
     CanvasGeometries geo;
-    const auto first = reinterpret_cast<uintptr_t>(geo.Arc(warp.factory.get(), 90.f));
-    ASSERT_NE(first, 0u);
+    // Hold the first path: without the reference the allocator may hand the
+    // same address back and the comparison below would prove nothing.
+    winrt::com_ptr<ID2D1PathGeometry> first;
+    first.copy_from(geo.Arc(warp.factory.get(), 90.f));
+    ASSERT_TRUE(first) << "a path is built for the first factory";
 
     winrt::com_ptr<ID2D1Factory1> other;
     ASSERT_TRUE(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, other.put())));
-    const auto second = reinterpret_cast<uintptr_t>(geo.Arc(other.get(), 90.f));
-    ASSERT_NE(second, 0u) << "a path is built again for the new factory";
-    EXPECT_NE(first, second) << "the old factory's path is not reused";
+    ID2D1PathGeometry* second = geo.Arc(other.get(), 90.f);
+    ASSERT_NE(second, nullptr) << "a path is built again for the new factory";
+    EXPECT_NE(first.get(), second) << "the old factory's path is not reused";
     EXPECT_EQ(geo.factory.get(), other.get()) << "the cache follows the current factory";
 }
 
