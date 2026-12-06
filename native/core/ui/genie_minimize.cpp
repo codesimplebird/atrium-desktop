@@ -683,6 +683,7 @@ bool GenieMinimize::Minimize(HWND window, std::function<void()> minimize)
     Arm(meta.frame);
     pending_ = window;
     pendingRequestId_ = ++nextSnapshotRequestId_;
+    pendingWaited_ = false;
     pendingMinimize_ = std::move(minimize);
     snapshots_.Request(window, 64, 64, 0, LargePictureMax(window), true, pendingRequestId_);
     SetTimer(surface_.Hwnd(), kFreshTimer, kFreshMs, nullptr);
@@ -692,18 +693,33 @@ bool GenieMinimize::Minimize(HWND window, std::function<void()> minimize)
 void GenieMinimize::RunPending()
 {
     KillTimer(surface_.Hwnd(), kFreshTimer);
-    const HWND window = std::exchange(pending_, nullptr);
-    pendingRequestId_ = 0;
-    std::function<void()> minimize = std::exchange(pendingMinimize_, nullptr);
-    if (!window || !minimize)
+    if (!pending_)
         return;
+    const HWND window = pending_;
     const std::optional<CachedPictureHit> hit = LookupCachedPicture(window);
     const std::optional<RECT> to = target_ ? target_(window) : std::nullopt;
     if (!enabled_ || !hit || !to) {
+        // A window's first capture sets its capture session up and can outlast one wait, which is what
+        // makes the first minimize of a window fall back. Wait one more while it is still running; a
+        // capture that has already finished without a picture is not worth holding the window for.
+        if (enabled_ && to && !pendingWaited_ && snapshots_.HasPending(window)) {
+            pendingWaited_ = true;
+            SetTimer(surface_.Hwnd(), kFreshTimer, kFreshMs, nullptr);
+            return;
+        }
+        pending_ = nullptr;
+        pendingRequestId_ = 0;
+        pendingWaited_ = false;
+        std::function<void()> minimize = std::exchange(pendingMinimize_, nullptr);
         Release(window);
-        minimize();
+        if (minimize)
+            minimize();
         return;
     }
+    pending_ = nullptr;
+    pendingRequestId_ = 0;
+    pendingWaited_ = false;
+    std::function<void()> minimize = std::exchange(pendingMinimize_, nullptr);
     pictureMeta_[window].poured = true;
     if (hardwareHost_) {
         eventMs_ = ClockMs();

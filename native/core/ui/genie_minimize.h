@@ -308,6 +308,7 @@ private:
     HWND pending_ = nullptr; // the bar's minimize, waiting for its picture
     uint64_t nextSnapshotRequestId_ = 0;
     uint64_t pendingRequestId_ = 0;
+    bool pendingWaited_ = false; // its first wait elapsed: one more, and only while a capture is still running
     HWND primed_ = nullptr;  // Prime()d, until primedUntil_ (GetTickCount64)
     uint64_t primedPicture_ = 0;
     RECT primedBounds_{};

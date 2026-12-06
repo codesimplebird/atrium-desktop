@@ -555,6 +555,12 @@ void WindowSnapshots::Request(HWND window, int maxWidth, int maxHeight, float ra
     cv_.notify_one();
 }
 
+bool WindowSnapshots::HasPending(HWND window) const
+{
+    std::lock_guard g(lock_);
+    return pending_.contains(window);
+}
+
 void WindowSnapshots::RequestShrink(HWND window, unsigned gen, std::shared_ptr<const WindowPicture> large, int largeMax)
 {
     if (!window || gen == 0 || !large || !large->ok || largeMax <= 0)

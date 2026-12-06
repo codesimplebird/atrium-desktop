@@ -108,6 +108,8 @@ public:
     // Pictures `window` at most maxWidth x maxHeight px, corners of `radius` px; with largeMax, also
     // a large one (at most largeMax px either way, the window's own corners, no shadow).
     void Request(HWND window, int maxWidth, int maxHeight, float radius, int largeMax = 0, bool urgent = false, uint64_t requestId = 0);
+    // Whether a capture of `window` is still queued or running: its first one sets a session up.
+    bool HasPending(HWND window) const;
     // Downsamples an existing `large` snapshot on the worker thread, announcing completion with `shrinkGen == gen`.
     void RequestShrink(HWND window, unsigned gen, std::shared_ptr<const WindowPicture> large, int largeMax);
     void SignalStop();
@@ -140,7 +142,7 @@ private:
     void EvictBackIfFull();
     void Worker();
 
-    std::mutex lock_;
+    mutable std::mutex lock_;
     std::condition_variable cv_;
     std::deque<Job> queue_;
     std::deque<ShrinkJob> shrinkQueue_;
