@@ -149,7 +149,7 @@ private:
     void Paint(Widget& w, Canvas& c);
     void StepBars(Widget& w, Canvas& c); // a music widget's bars, a frame on
     static float GlideScroll(Widget& w, Canvas& c);
-    static void PaintShadow(Canvas& c, D2D1_RECT_F face);
+    void PaintShadow(Canvas& c, D2D1_RECT_F face);
     // Notes and reminders: a click starts typing, keys edit, losing the focus ends it.
     void Click(Widget& w, POINT content);
     void StartEdit(Widget& w, int item);
