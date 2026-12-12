@@ -22,6 +22,7 @@
 #include "shell/game_pause.h"
 #include "shell/games.h"
 #include "shell/ime_status.h"
+#include "shell/keyboard_layouts.h"
 #include "shell/messengers.h"
 #include "shell/notification_listener.h"
 #include "shell/shell_launch.h"
@@ -38,8 +39,6 @@
 #include "ui/glass_menu.h"
 #include "ui/menu_bar.h"
 #include "ui/ime_bubble.h"
-
-#include <imm.h>
 #include "ui/notifications.h"
 #include "ui/popup_theme.h"
 #include "ui/stage_host.h"
@@ -229,72 +228,34 @@ namespace {
 // The entries of the input method's layout list, above the ids of the layouts themselves.
 constexpr int kLayoutFirst = 0x4C00, kLayoutSettings = 0x4CFF;
 
-std::vector<HKL> InstalledLayouts()
-{
-    const int count = GetKeyboardLayoutList(0, nullptr);
-    if (count <= 0)
-        return {};
-    std::vector<HKL> layouts(size_t(count), nullptr);
-    const int got = GetKeyboardLayoutList(count, layouts.data());
-    layouts.resize(size_t(std::max(got, 0)));
-    return layouts;
-}
-
-// What an input method calls itself, else the layout's own text, else its language.
-std::wstring LayoutName(HKL hkl)
-{
-    wchar_t name[256]{};
-    if (ImmGetDescriptionW(hkl, name, DWORD(std::size(name))) > 0 && name[0])
-        return name;
-    const DWORD klid = DWORD(reinterpret_cast<uintptr_t>(hkl) & 0xffffffff);
-    wchar_t id[16]{};
-    swprintf_s(id, L"%08X", unsigned(klid));
-    const std::wstring key = L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\" + std::wstring(id);
-    wchar_t text[128]{};
-    DWORD bytes = sizeof(text);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"Layout Text", RRF_RT_REG_SZ, nullptr, text, &bytes) == ERROR_SUCCESS && text[0])
-        return text;
-    wchar_t language[96]{};
-    if (GetLocaleInfoW(MAKELCID(LOWORD(klid), SORT_DEFAULT), LOCALE_SLOCALIZEDDISPLAYNAME, language, int(std::size(language))) > 0 && language[0])
-        return language;
-    return std::wstring(id);
-}
-
-// The layout a pick applies to: the window in front, as Windows' own switcher does.
-void SwitchLayout(HKL hkl)
-{
-    if (const HWND foreground = GetForegroundWindow())
-        PostMessageW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(hkl));
-}
-
 } // namespace
 
 void ShowLayoutMenu(RECT anchor)
 {
-    const std::vector<HKL> layouts = InstalledLayouts();
-    if (!g_app.menu || !g_app.activeBar || layouts.empty())
+    const std::vector<InputMethod> methods = InstalledInputMethods();
+    if (!g_app.menu || !g_app.activeBar || methods.empty())
         return;
-    const DWORD current = g_app.imeWatch.State().layout;
+    const InputMethod* current = ActiveInputMethod(methods);
     std::vector<MenuEntry> entries;
-    entries.reserve(layouts.size() + 2);
-    for (size_t i = 0; i < layouts.size(); ++i) {
+    entries.reserve(methods.size() + 2);
+    for (size_t i = 0; i < methods.size(); ++i) {
         MenuEntry entry;
-        entry.text = LayoutName(layouts[i]);
+        entry.text = methods[i].name;
         entry.id = kLayoutFirst + int(i);
-        entry.checked = (DWORD(reinterpret_cast<uintptr_t>(layouts[i]) & 0xffffffff) == current);
+        entry.checked = current == &methods[i];
         entries.push_back(std::move(entry));
     }
     entries.push_back({});
     entries.push_back({Tr(L"More keyboard settings…"), kLayoutSettings});
     const POINT at{(anchor.left + anchor.right) / 2, anchor.top};
-    g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [layouts](int id) {
+    g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [methods](int id) {
         if (id == kLayoutSettings) {
             LaunchShellAsync(L"open", L"ms-settings:keyboard");
             return;
         }
         const size_t index = size_t(id - kLayoutFirst);
-        if (index < layouts.size())
-            SwitchLayout(layouts[index]);
+        if (index < methods.size())
+            ActivateInputMethod(methods[index]);
     });
 }
 
