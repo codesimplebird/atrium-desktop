@@ -59,6 +59,7 @@ The glass bends what is behind it, with a touch of highlight and dispersion at t
 - Multiple displays: dwell at the bottom edge of another monitor to summon the dock, or pin it to the primary display, a chosen display, or all displays. Under Displays in Settings, choose whether taskbar apps appear on all displays, the primary display plus the window's display, or only the window's display, and tune the cross-display dwell time.
 - Widgets and Stage Manager can each target a chosen display; if that display disconnects, they fall back to the primary display and return automatically when it reconnects.
 - Turn on the genie effect and a minimized window pours into its icon on the bar, bending as it goes, as on macOS; restored from the bar, it pours back out the same way.
+- Input methods: click 中 to switch Chinese/English; the keyboard button beside it lists every keyboard layout and input method (text services such as Sogou and Microsoft Pinyin included), checks the one in use and switches on a pick. Its last row opens Windows' own keyboard settings.
 
 ### Menu bar
 
