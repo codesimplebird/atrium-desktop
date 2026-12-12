@@ -1288,6 +1288,8 @@
   "{0} (row {1})": "{0}（第 {1} 行）",
   "Clear this place": "清空这个位置",
   "Pick a layout for each row, then click a place to choose what goes there: in a round place a module is a round button, in the others a tile. A row with places left empty closes up in the control centre. Wi-Fi, Bluetooth, battery, casting, brightness and sound always stay.": "为每一行选一种格局，再点格子选择放什么：放在圆形格子里的模块显示为圆形按钮，其余显示为磁贴。没填满的行在控制中心里会自动收拢。Wi‑Fi、蓝牙、电池、投屏、亮度和声音始终保留。",
-  "Round buttons": "圆形按钮"
+  "Round buttons": "圆形按钮",
+  "Keyboard layout": "键盘布局",
+  "More keyboard settings…": "更多键盘设置…"
  }
 }

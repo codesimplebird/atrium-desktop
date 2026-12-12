@@ -216,7 +216,11 @@ void Bar::ClickEntry(const std::wstring& key)
     const RECT anchor = EntryRect(key);
     if (key == kMoreKey && onOverflow)
         onOverflow(hidden_, anchor);
-    for (auto [k, f] : {std::pair{kStartKey, &onStartClick}, {kNotifyKey, &onNotifyClick}, {kTrayKey, &onTrayClick}, {kStatusKey, &onStatusClick}})
+    for (auto [k, f] : {std::pair{kStartKey, &onStartClick},
+                        {kNotifyKey, &onNotifyClick},
+                        {kTrayKey, &onTrayClick},
+                        {kStatusKey, &onStatusClick},
+                        {kLayoutKey, &onLayoutClick}})
         if (key == k && *f)
             (*f)(anchor);
     for (auto [k, f] : {std::pair{kClockKey, &onClockClick}, {kDesktopKey, &onDesktopClick}, {kImeKey, &onImeClick}})
@@ -668,6 +672,8 @@ std::wstring Bar::TooltipText(const std::wstring& key) const
         return Tr(L"Tray");
     if (key == kImeKey)
         return Tr(L"Input method");
+    if (key == kLayoutKey)
+        return Tr(L"Keyboard layout");
     if (key == kDesktopKey)
         return Tr(L"Show Desktop");
     if (key == kStatusKey) {
