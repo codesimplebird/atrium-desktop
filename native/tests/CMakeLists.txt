@@ -142,6 +142,12 @@ gtest_discover_tests(ime_glyph_tests
     DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS "unit" TIMEOUT 20)
 
+add_executable(keyboard_layout_tests gtest_mta_env.cpp keyboard_layouts.cpp)
+target_link_libraries(keyboard_layout_tests PRIVATE atrium_core_lib GTest::gtest_main)
+gtest_discover_tests(keyboard_layout_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "unit" TIMEOUT 20)
+
 add_executable(localization_tests gtest_mta_env.cpp localization_checks.cpp)
 target_link_libraries(localization_tests PRIVATE atrium_core_lib GTest::gtest_main)
 add_custom_command(TARGET localization_tests POST_BUILD
