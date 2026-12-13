@@ -44,6 +44,7 @@ private:
     void Run();
     void Serve(HANDLE pipe);
     std::string Handle(const std::string& request);
+    std::string HandleAddWidget(const winrt::Windows::Data::Json::JsonObject& o);
     std::optional<std::string> HandlePick(const std::wstring& op, const winrt::Windows::Data::Json::JsonObject& o);
     void SetCurrent(const Settings& s);
     bool Save(const Settings& s, std::wstring* warning = nullptr, std::wstring* error = nullptr) const;

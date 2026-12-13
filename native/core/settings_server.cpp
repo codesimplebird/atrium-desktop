@@ -69,6 +69,32 @@ bool MatchesExpected(const json::JsonObject& o, const std::wstring& instanceId, 
     return true;
 }
 
+// A string member of a request, left as it is when the member is missing: false when it is there but of
+// another type, which GetNamedString would throw on.
+bool ReadString(const json::JsonObject& o, const wchar_t* name, std::wstring& out)
+{
+    if (!o.HasKey(name))
+        return true;
+    const auto v = o.GetNamedValue(name);
+    if (v.ValueType() != json::JsonValueType::String)
+        return false;
+    out = v.GetString();
+    return true;
+}
+
+// An unsigned number member of a request, left as it is when the member is missing: false when it is of
+// another type.
+bool ReadNumber(const json::JsonObject& o, const wchar_t* name, uint64_t& out)
+{
+    if (!o.HasKey(name))
+        return true;
+    const auto v = o.GetNamedValue(name);
+    if (v.ValueType() != json::JsonValueType::Number)
+        return false;
+    out = uint64_t(v.GetNumber());
+    return true;
+}
+
 std::string ConflictReply(const std::wstring& instanceId, uint64_t revision, const Settings& saved, const Settings& current)
 {
     json::JsonObject r;
@@ -291,6 +317,23 @@ void SettingsServer::FinishPick(uint64_t id, std::string reply)
         it->second = std::move(reply);
 }
 
+// add-widget: no settings change (no txn_: the UI thread may be waiting for it in Modify).
+std::string SettingsServer::HandleAddWidget(const json::JsonObject& o)
+{
+    if (!host_)
+        return Reply(L"error", L"no room for another widget");
+    std::wstring kind, size = L"small";
+    if (!ReadString(o, L"kind", kind) || !ReadString(o, L"size", size))
+        return Reply(L"error", L"malformed request");
+    WidgetKind widgetKind;
+    WidgetSize widgetSize;
+    if (!DesktopWidgets::ParseNames(kind, size, widgetKind, widgetSize))
+        return Reply(L"error", L"unknown widget kind");
+    DWORD_PTR added = 0;
+    SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
+    return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
+}
+
 // pick-apps and pick-result (no settings change: no txn_); nullopt for any other request.
 std::optional<std::string> SettingsServer::HandlePick(const std::wstring& op, const json::JsonObject& o)
 {
@@ -298,7 +341,9 @@ std::optional<std::string> SettingsServer::HandlePick(const std::wstring& op, co
         // Launchpad opens to choose apps; the answer is asked for with pick-result (a pick takes the user's time).
         if (!host_)
             return Reply(L"error", L"no host window");
-        const std::wstring target(o.GetNamedString(L"for", L""));
+        std::wstring target;
+        if (!ReadString(o, L"for", target))
+            return Reply(L"error", L"malformed request");
         const PickPurpose purpose = target == L"stage" ? PickPurpose::Stage : target == L"dock" ? PickPurpose::Dock : PickPurpose::MenuBar;
         uint64_t id = 0;
         {
@@ -315,7 +360,9 @@ std::optional<std::string> SettingsServer::HandlePick(const std::wstring& op, co
         return Narrow(std::wstring(r.Stringify()));
     }
     if (op == L"pick-result") {
-        const auto id = uint64_t(o.GetNamedNumber(L"id", 0));
+        uint64_t id = 0;
+        if (!ReadNumber(o, L"id", id))
+            return Reply(L"error", L"malformed request");
         std::lock_guard g(pickLock_);
         const auto it = picks_.find(id);
         if (it == picks_.end())
@@ -332,23 +379,12 @@ std::optional<std::string> SettingsServer::HandlePick(const std::wstring& op, co
 std::string SettingsServer::Handle(const std::string& request)
 {
     json::JsonObject o{nullptr};
-    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"op"))
+    std::wstring op;
+    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"op") || !ReadString(o, L"op", op))
         return Reply(L"error", L"malformed request");
-    std::wstring op(o.GetNamedString(L"op", L""));
 
-    if (op == L"add-widget") {
-        // Not a settings change (no txn_: the UI thread may be waiting for it in Modify).
-        if (!host_)
-            return Reply(L"error", L"no room for another widget");
-        std::wstring kind(o.GetNamedString(L"kind", L"")), size(o.GetNamedString(L"size", L"small"));
-        WidgetKind widgetKind;
-        WidgetSize widgetSize;
-        if (!DesktopWidgets::ParseNames(kind, size, widgetKind, widgetSize))
-            return Reply(L"error", L"unknown widget kind");
-        DWORD_PTR added = 0;
-        SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
-        return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
-    }
+    if (op == L"add-widget")
+        return HandleAddWidget(o);
     if (std::optional<std::string> reply = HandlePick(op, o))
         return *reply;
 

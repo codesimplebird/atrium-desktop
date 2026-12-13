@@ -280,6 +280,51 @@ TEST(SettingsServerTest, Lifecycle)
         << "legacy commit advances revision to 4 and updates current";
 }
 
+// A member of another type than the handler reads is an error reply: GetNamedString would throw on it, and
+// nothing on the pipe thread catches.
+TEST(SettingsServerTest, MistypedMembersAreErrors)
+{
+    TempDir temp(L"atrium-pipe-mistyped-test-");
+    const fs::path cfgPath = temp.path / L"settings.json";
+    atrium::Settings initial;
+    ASSERT_TRUE(atrium::SaveSettingsTo(cfgPath.wstring(), initial)) << "seed initial temp settings.json";
+
+    // add-widget and pick-apps read their members only under a host window.
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    constexpr wchar_t kClassName[] = L"AtriumSettingsMistypedTest";
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = kClassName;
+    WindowClassGuard classGuard;
+    classGuard.className = kClassName;
+    classGuard.instance = instance;
+    classGuard.registered = RegisterClassExW(&wc) != 0;
+    MessageWindowGuard host;
+    host.hwnd = CreateWindowExW(0, kClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, nullptr);
+    ASSERT_NE(host.hwnd, nullptr) << "creates message-only host window";
+
+    const std::wstring pipeName = L"\\\\.\\pipe\\Atrium.Core.MistypedTest." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    atrium::SettingsServer server(host.hwnd, initial, pipeName, cfgPath.wstring());
+    ASSERT_TRUE(WaitForServerReady(server)) << "SettingsServer becomes ready on custom pipe name";
+    HandleCloser client;
+    client.handle = ConnectTestPipe(pipeName);
+    ASSERT_NE(client.handle, INVALID_HANDLE_VALUE) << "same-user client connects";
+
+    json::JsonObject request;
+    for (const wchar_t* text :
+         {LR"({"op":5})", LR"({"op":null})", LR"({"op":"pick-result","id":"x"})", LR"({"op":"add-widget","kind":7})", LR"({"op":"pick-apps","for":true})"}) {
+        ASSERT_TRUE(json::JsonObject::TryParse(text, request)) << text;
+        json::JsonObject reply{nullptr};
+        ASSERT_TRUE(Transact(client.handle, request, reply)) << text;
+        EXPECT_EQ(reply.GetNamedString(L"op", L""), L"error") << text;
+    }
+    request.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
+    json::JsonObject state{nullptr};
+    ASSERT_TRUE(Transact(client.handle, request, state)) << "the server answers after them";
+    EXPECT_EQ(state.GetNamedString(L"op", L""), L"state");
+}
+
 TEST(SettingsServerTest, PostsReadyMessage)
 {
     TempDir temp(L"atrium-ready-test-");

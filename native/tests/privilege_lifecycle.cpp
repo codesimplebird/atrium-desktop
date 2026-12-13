@@ -460,6 +460,30 @@ TEST(PrivilegeLifecycleTest, LifecycleAndSettingsServers)
         << "LifecycleServer quit replies accepted immediately while SettingsServer client remains open";
 }
 
+// A mistyped cmd or page is an error reply, not an exception on the pipe thread. The server answers one
+// message per connection.
+TEST(PrivilegeLifecycleTest, MistypedRequestsAreErrors)
+{
+    const std::wstring lifecyclePipe =
+        L"\\\\.\\pipe\\Atrium.Lifecycle.MistypedTest." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    std::atomic<int> opened{0};
+    atrium::LifecycleServer server(nullptr, lifecyclePipe, atrium::LifecycleCallbacks{.onOpenSettings = [&](const std::wstring&) { opened.fetch_add(1); }});
+    ASSERT_TRUE(WaitReady(server)) << "LifecycleServer becomes ready";
+
+    json::JsonObject request;
+    for (const wchar_t* text : {LR"({"cmd":5})", LR"({"cmd":null})", LR"({"cmd":"open-settings","page":5})", LR"({"cmd":"open-settings","page":null})"}) {
+        HandleCloser client;
+        client.handle = ConnectMessagePipe(lifecyclePipe);
+        ASSERT_NE(client.handle, INVALID_HANDLE_VALUE) << text << " connects";
+        ASSERT_TRUE(json::JsonObject::TryParse(text, request)) << text;
+        json::JsonObject reply{nullptr};
+        ASSERT_TRUE(TransactJson(client.handle, request, reply)) << text << " gets a reply";
+        EXPECT_TRUE(reply.HasKey(L"ok") && reply.GetNamedValue(L"ok").ValueType() == json::JsonValueType::Boolean && !reply.GetNamedBoolean(L"ok"))
+            << text << " is an error";
+    }
+    EXPECT_EQ(opened.load(), 0) << "a mistyped page never reaches the callback";
+}
+
 TEST(PrivilegeLifecycleTest, LifecyclePausedAndStalledCases)
 {
     using namespace atrium;

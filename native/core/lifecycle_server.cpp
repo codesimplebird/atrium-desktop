@@ -50,6 +50,19 @@ std::string Narrow(const std::wstring& w)
 
 std::string JsonStringify(const json::JsonObject& obj) { return Narrow(std::wstring(obj.Stringify())); }
 
+// A string member of a request, left as it is when the member is missing: false when it is there but of
+// another type, which GetNamedString would throw on.
+bool ReadString(const json::JsonObject& o, const wchar_t* name, std::wstring& out)
+{
+    if (!o.HasKey(name))
+        return true;
+    const auto v = o.GetNamedValue(name);
+    if (v.ValueType() != json::JsonValueType::String)
+        return false;
+    out = v.GetString();
+    return true;
+}
+
 std::string ErrorReply(const wchar_t* error)
 {
     json::JsonObject o;
@@ -331,9 +344,9 @@ void LifecycleServer::Serve(HANDLE pipe)
 std::string LifecycleServer::Handle(const std::string& request)
 {
     json::JsonObject o{nullptr};
-    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"cmd"))
+    std::wstring cmd;
+    if (!json::JsonObject::TryParse(Widen(request), o) || !o.HasKey(L"cmd") || !ReadString(o, L"cmd", cmd))
         return ErrorReply(L"malformed_request");
-    const std::wstring cmd(o.GetNamedString(L"cmd", L""));
     const PrivilegeMode mode = callbacks_.privilegeModeProvider ? callbacks_.privilegeModeProvider() : CurrentPrivilegeMode();
 
     if (cmd == L"ping") {
@@ -346,7 +359,9 @@ std::string LifecycleServer::Handle(const std::string& request)
         return JsonStringify(r);
     }
     if (cmd == L"open-settings") {
-        const std::wstring page(o.GetNamedString(L"page", L""));
+        std::wstring page;
+        if (!ReadString(o, L"page", page))
+            return ErrorReply(L"invalid_page");
         if (callbacks_.onOpenSettings)
             callbacks_.onOpenSettings(page);
         else if (host_)
