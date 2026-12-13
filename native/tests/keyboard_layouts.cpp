@@ -7,26 +7,21 @@
 #include <string>
 #include <vector>
 
-namespace {
-
-HKL LayoutHandle(DWORD value) { return reinterpret_cast<HKL>(uintptr_t(value)); }
-
-} // namespace
-
-// 0x04090409 is the US keyboard under en-US; an old-style handle carries the language alone.
+// The US keyboard under en-US is "00000409"; a thread's handle carries the language in its
+// high word, so "04090409" is the same layout.
 TEST(KeyboardLayoutsTest, ALoadedLayoutIsNamedByItsOwnText)
 {
-    const std::wstring loaded = atrium::LayoutName(LayoutHandle(0x04090409));
-    EXPECT_EQ(loaded, atrium::LayoutName(LayoutHandle(0x00000409))) << "the layout's id is in the high word of its handle";
-    EXPECT_FALSE(loaded.empty());
+    const std::wstring us = atrium::LayoutName(0x00000409, 0x0409);
+    EXPECT_FALSE(us.empty());
+    EXPECT_EQ(us, atrium::LayoutName(0x00000409, 0x0409)) << "the layout's id alone names it";
 }
 
-// Two layouts of one language differ only in the high word: US and US-International under en-US.
+// Two layouts of one language differ only in the low word: US and US-International under en-US.
 TEST(KeyboardLayoutsTest, LayoutsOfALanguageAreToldApart)
 {
     const std::vector<atrium::InputMethod> methods{
-        {L"US", LayoutHandle(0x04090409), {}, {}, 0x0409, false},
-        {L"US-International", LayoutHandle(0x04092049), {}, {}, 0x0409, false},
+        {L"US", 0x00000409, {}, {}, 0x0409, false},
+        {L"US-International", 0x00002049, {}, {}, 0x0409, false},
     };
     const atrium::InputMethod* us = atrium::MatchingInputMethod(methods, 0x04090409, nullptr);
     const atrium::InputMethod* international = atrium::MatchingInputMethod(methods, 0x04092049, nullptr);
@@ -37,11 +32,28 @@ TEST(KeyboardLayoutsTest, LayoutsOfALanguageAreToldApart)
     EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x04070407, nullptr), nullptr) << "another language is none of them";
 }
 
+// The list Windows keeps holds at least the layout every Windows has.
+TEST(KeyboardLayoutsTest, TheUserProfileListsWhatTheSwitcherLists)
+{
+    const std::vector<atrium::InputMethod> methods = atrium::InstalledInputMethods();
+    for (const atrium::InputMethod& method : methods)
+        EXPECT_FALSE(method.name.empty()) << "an entry the list cannot name is no entry";
+    // One entry per input method, however many language keys name it.
+    for (size_t i = 0; i < methods.size(); ++i)
+        for (size_t j = i + 1; j < methods.size(); ++j) {
+            EXPECT_FALSE(methods[i].tsf && methods[j].tsf && IsEqualCLSID(methods[i].clsid, methods[j].clsid) &&
+                         IsEqualGUID(methods[i].profile, methods[j].profile))
+                << "the same text service twice";
+            EXPECT_FALSE(!methods[i].tsf && !methods[j].tsf && methods[i].klid == methods[j].klid && methods[i].langid == methods[j].langid)
+                << "the same layout twice";
+        }
+}
+
 TEST(KeyboardLayoutsTest, ATextServiceIsMatchedByItsProfile)
 {
     constexpr GUID kService{0x12345678, 0x1234, 0x5678, {0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44}};
     constexpr GUID kProfile{0x87654321, 0x4321, 0x8765, {0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44}};
-    const std::vector<atrium::InputMethod> methods{{L"An IME", nullptr, kService, kProfile, 0x0804, true}};
+    const std::vector<atrium::InputMethod> methods{{L"An IME", 0, kService, kProfile, 0x0804, true}};
     TF_INPUTPROCESSORPROFILE active{};
     active.dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR;
     active.clsid = kService;

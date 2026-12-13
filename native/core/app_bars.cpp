@@ -232,10 +232,12 @@ constexpr int kLayoutFirst = 0x4C00, kLayoutSettings = 0x4CFF;
 
 void ShowLayoutMenu(RECT anchor)
 {
+    // The window the pick applies to: the one in front now, which the menu (no-activate) keeps in front.
+    const HWND target = GetForegroundWindow();
     const std::vector<InputMethod> methods = InstalledInputMethods();
     if (!g_app.menu || !g_app.activeBar || methods.empty())
         return;
-    const InputMethod* current = ActiveInputMethod(methods);
+    const InputMethod* current = ActiveInputMethod(methods, target);
     std::vector<MenuEntry> entries;
     entries.reserve(methods.size() + 2);
     for (size_t i = 0; i < methods.size(); ++i) {
@@ -247,8 +249,6 @@ void ShowLayoutMenu(RECT anchor)
     }
     entries.push_back({});
     entries.push_back({Tr(L"More keyboard settings…"), kLayoutSettings});
-    // The window the pick applies to: the one in front now, which the menu (no-activate) keeps in front.
-    const HWND target = GetForegroundWindow();
     const POINT at{(anchor.left + anchor.right) / 2, anchor.top};
     g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [methods, target](int id) {
         if (id == kLayoutSettings) {
