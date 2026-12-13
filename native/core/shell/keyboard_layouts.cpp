@@ -199,23 +199,64 @@ const InputMethod* ActiveInputMethod(const std::vector<InputMethod>& methods)
     return MatchingInputMethod(methods, layout, &active);
 }
 
-void ActivateInputMethod(const InputMethod& method)
+namespace {
+
+// The window a switch applies to: the one in front, by its focus window as the shell posts
+// to it. Our own surfaces are never it.
+HWND TargetWindow(HWND given)
 {
-    const HWND foreground = GetForegroundWindow();
+    HWND foreground = given && IsWindow(given) ? given : GetForegroundWindow();
+    if (foreground && GetWindowThreadProcessId(foreground, nullptr) == GetCurrentProcessId())
+        foreground = nullptr;
     if (!foreground)
+        return nullptr;
+    const DWORD thread = GetWindowThreadProcessId(foreground, nullptr);
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetGUIThreadInfo(thread, &info) && info.hwndFocus)
+        return info.hwndFocus;
+    return foreground;
+}
+
+// The language's input method as the switcher records it: "0804:{CLSID}{GUID}". A text
+// service is chosen by this value; activating its profile in our process changes nothing,
+// as the profile is per thread.
+void RecordChoice(const InputMethod& method)
+{
+    wchar_t value[128]{};
+    swprintf_s(value, L"%04X{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", unsigned(method.langid),
+               method.clsid.Data1, method.clsid.Data2, method.clsid.Data3, method.clsid.Data4[0], method.clsid.Data4[1], method.clsid.Data4[2],
+               method.clsid.Data4[3], method.clsid.Data4[4], method.clsid.Data4[5], method.clsid.Data4[6], method.clsid.Data4[7], method.profile.Data1,
+               method.profile.Data2, method.profile.Data3, method.profile.Data4[0], method.profile.Data4[1], method.profile.Data4[2], method.profile.Data4[3],
+               method.profile.Data4[4], method.profile.Data4[5], method.profile.Data4[6], method.profile.Data4[7]);
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
         return;
+    RegSetValueExW(key, L"InputMethodOverride", 0, REG_SZ, reinterpret_cast<const BYTE*>(value), DWORD((wcslen(value) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+}
+
+} // namespace
+
+void ActivateInputMethod(const InputMethod& method, HWND target)
+{
+    const HWND window = TargetWindow(target);
+    if (!window)
+        return;
+    // Ask for the language's layout: Windows takes the language's chosen input method with it.
+    const DWORD language = (DWORD(method.langid) << 16) | DWORD(method.langid);
     if (!method.tsf) {
-        PostMessageW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(method.hkl));
+        // A real handle, not the id the registry names: Windows ignores a layout it never loaded.
+        wchar_t id[16]{};
+        swprintf_s(id, L"%08X", unsigned(LayoutId(method.hkl) & 0xffff));
+        const HKL loaded = LoadKeyboardLayoutW(id, 0);
+        PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(loaded ? loaded : method.hkl));
         return;
     }
-    winrt::com_ptr<ITfInputProcessorProfiles> profiles = Profiles();
-    if (!profiles)
-        return;
-    // A text service has no keyboard layout to ask for: its profile is the switch. Made as
-    // the switcher makes it, so the window in front, on another thread, takes it up.
-    const HRESULT hr = profiles->ActivateLanguageProfile(method.clsid, method.langid, method.profile);
-    if (FAILED(hr))
-        Log(L"layouts: activating a text service failed (0x%08X)", unsigned(hr));
+    RecordChoice(method);
+    PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(language));
 }
+
+void ActivateInputMethod(const InputMethod& method) { ActivateInputMethod(method, nullptr); }
 
 } // namespace atrium

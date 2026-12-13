@@ -43,7 +43,10 @@ std::wstring LayoutName(HKL hkl);
 // on it (nullptr when none): a text service by its profile, a keyboard layout by its whole handle.
 const InputMethod* MatchingInputMethod(const std::vector<InputMethod>& methods, DWORD layout, const TF_INPUTPROCESSORPROFILE* activeProfile);
 
-// Switches the foreground window to `method`, as the input switcher does.
+// Switches the window in front to `method`, as the input switcher does.
 void ActivateInputMethod(const InputMethod& method);
+
+// The same, for the window that was in front when the list opened (`nullptr`: the one now).
+void ActivateInputMethod(const InputMethod& method, HWND target);
 
 } // namespace atrium

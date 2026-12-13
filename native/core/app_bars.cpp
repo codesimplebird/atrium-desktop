@@ -247,15 +247,17 @@ void ShowLayoutMenu(RECT anchor)
     }
     entries.push_back({});
     entries.push_back({Tr(L"More keyboard settings…"), kLayoutSettings});
+    // The window the pick applies to: the one in front now, which the menu (no-activate) keeps in front.
+    const HWND target = GetForegroundWindow();
     const POINT at{(anchor.left + anchor.right) / 2, anchor.top};
-    g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [methods](int id) {
+    g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [methods, target](int id) {
         if (id == kLayoutSettings) {
             LaunchShellAsync(L"open", L"ms-settings:keyboard");
             return;
         }
         const size_t index = size_t(id - kLayoutFirst);
         if (index < methods.size())
-            ActivateInputMethod(methods[index]);
+            ActivateInputMethod(methods[index], target);
     });
 }
 
