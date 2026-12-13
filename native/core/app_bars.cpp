@@ -239,15 +239,21 @@ void ShowLayoutMenu(RECT anchor)
         return;
     const InputMethod* current = ActiveInputMethod(methods, target);
     std::vector<MenuEntry> entries;
-    entries.reserve(methods.size() + 2);
+    entries.reserve(methods.size() + 3);
+    bool anyTextService = false;
     for (size_t i = 0; i < methods.size(); ++i) {
         MenuEntry entry;
         entry.text = methods[i].name;
         entry.id = kLayoutFirst + int(i);
         entry.checked = current == &methods[i];
+        // A language whose keyboards are text services (搜狗, 青简) is switched as a language:
+        // which of its services is in use is Windows' own (Win+Space), not this list's.
+        anyTextService = anyTextService || methods[i].tsf;
         entries.push_back(std::move(entry));
     }
     entries.push_back({});
+    if (anyTextService)
+        entries.push_back({Tr(L"The input method in a language is switched with Win+Space"), 0, false, true});
     entries.push_back({Tr(L"More keyboard settings…"), kLayoutSettings});
     const POINT at{(anchor.left + anchor.right) / 2, anchor.top};
     g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [methods, target](int id) {
