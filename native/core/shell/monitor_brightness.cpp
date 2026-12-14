@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
+#include <mutex>
 #include <utility>
 
 namespace atrium {
@@ -23,6 +24,12 @@ namespace {
 constexpr BYTE kVcpLuminance = 0x10;
 constexpr int kDdcAttempts = 2;
 constexpr DWORD kDdcRetryDelayMs = 30;
+constexpr DWORD kDdcMinWriteGapMs = 60;
+
+std::mutex g_brightnessCacheMutex;
+DisplayBrightnessCache g_brightnessCache;
+std::mutex g_ddcWriteMutex;
+ULONGLONG g_lastDdcWriteMs = 0;
 
 bool EqualOrdinalIgnoreCase(std::wstring_view a, std::wstring_view b)
 {
@@ -280,56 +287,84 @@ std::vector<MonitorEnumEntry> EnumerateActiveMonitors()
     return list;
 }
 
-void PauseBetweenDdcAttempts()
+void PauseDdcMs(DWORD delayMs)
 {
+    if (delayMs == 0)
+        return;
     if (HANDLE timer = CreateWaitableTimerW(nullptr, TRUE, nullptr)) {
         LARGE_INTEGER due;
-        due.QuadPart = -LONGLONG(kDdcRetryDelayMs) * 10000LL;
+        due.QuadPart = -LONGLONG(delayMs) * 10000LL;
         if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
-            WaitForSingleObject(timer, kDdcRetryDelayMs + 50);
+            WaitForSingleObject(timer, delayMs + 50);
         CloseHandle(timer);
     }
 }
 
-bool ReadDdcBrightness(HANDLE phys, int& outPercent, uint32_t& outMin, uint32_t& outMax)
+void ThrottleDdcWrite()
 {
+    std::lock_guard lock(g_ddcWriteMutex);
+    const ULONGLONG now = GetTickCount64();
+    if (g_lastDdcWriteMs != 0 && now >= g_lastDdcWriteMs && now - g_lastDdcWriteMs < kDdcMinWriteGapMs)
+        PauseDdcMs(DWORD(kDdcMinWriteGapMs - (now - g_lastDdcWriteMs)));
+    g_lastDdcWriteMs = GetTickCount64();
+}
+
+bool ReadDdcBrightness(HANDLE phys, int& outPercent, uint32_t& outMin, uint32_t& outMax, bool& outLowLevel)
+{
+    // Respect explicit monitor capability reports so external displays without DDC/CI
+    // brightness support stay marked non-adjustable (#451).
+    DWORD caps = 0, colorTemps = 0;
+    const bool hasCaps = GetMonitorCapabilities(phys, &caps, &colorTemps) != FALSE;
+    if (hasCaps && (caps & MC_CAPS_BRIGHTNESS) == 0)
+        return false;
+
     for (int attempt = 0; attempt < kDdcAttempts; ++attempt) {
         if (attempt > 0)
-            PauseBetweenDdcAttempts();
+            PauseDdcMs(kDdcRetryDelayMs);
+        DWORD minB = 0, curB = 0, maxB = 0;
+        if (GetMonitorBrightness(phys, &minB, &curB, &maxB) && IsReasonableDdcRange(curB, minB, maxB)) {
+            const int pct = NormalizeBrightness(curB, minB, maxB);
+            if (pct >= 0) {
+                outPercent = pct;
+                outMin = minB;
+                outMax = maxB;
+                outLowLevel = false;
+                return true;
+            }
+        }
+    }
+    for (int attempt = 0; attempt < kDdcAttempts; ++attempt) {
+        if (attempt > 0)
+            PauseDdcMs(kDdcRetryDelayMs);
+        MC_VCP_CODE_TYPE vcpType = MC_SET_PARAMETER;
         DWORD cur = 0, maxVal = 0;
-        if (GetVCPFeatureAndVCPFeatureReply(phys, kVcpLuminance, nullptr, &cur, &maxVal) && maxVal > 0) {
+        if (GetVCPFeatureAndVCPFeatureReply(phys, kVcpLuminance, &vcpType, &cur, &maxVal) && vcpType == MC_SET_PARAMETER &&
+            IsReasonableDdcRange(cur, 0, maxVal)) {
             const int pct = NormalizeBrightness(cur, 0, maxVal);
             if (pct >= 0) {
                 outPercent = pct;
                 outMin = 0;
                 outMax = maxVal;
+                outLowLevel = true;
                 return true;
             }
-        }
-    }
-    DWORD minB = 0, curB = 0, maxB = 0;
-    if (GetMonitorBrightness(phys, &minB, &curB, &maxB) && maxB > minB) {
-        const int pct = NormalizeBrightness(curB, minB, maxB);
-        if (pct >= 0) {
-            outPercent = pct;
-            outMin = minB;
-            outMax = maxB;
-            return true;
         }
     }
     return false;
 }
 
-bool WriteDdcBrightness(HANDLE phys, int percent, uint32_t rawMin, uint32_t rawMax)
+bool WriteDdcBrightness(HANDLE phys, int percent, uint32_t rawMin, uint32_t rawMax, bool lowLevel)
 {
     const uint32_t target = DenormalizeBrightness(percent, rawMin, rawMax);
+    ThrottleDdcWrite();
     for (int attempt = 0; attempt < kDdcAttempts; ++attempt) {
         if (attempt > 0)
-            PauseBetweenDdcAttempts();
-        if (SetVCPFeature(phys, kVcpLuminance, target))
+            PauseDdcMs(kDdcRetryDelayMs);
+        const BOOL ok = lowLevel ? SetVCPFeature(phys, kVcpLuminance, target) : SetMonitorBrightness(phys, target);
+        if (ok)
             return true;
     }
-    return SetMonitorBrightness(phys, target) != FALSE;
+    return (lowLevel ? SetMonitorBrightness(phys, target) : SetVCPFeature(phys, kVcpLuminance, target)) != FALSE;
 }
 
 std::wstring ResolveDisplayFriendlyName(const CcdTarget* target, const wchar_t* rawPhysDesc, int& displayNum)
@@ -379,7 +414,8 @@ void CollectDdcForMonitor(const MonitorEnumEntry& m, const std::vector<CcdTarget
         // A monitor without DDC/CI (or with it off in its own menu) stays on the list at -1: shown, not adjustable.
         int pct = -1;
         uint32_t rawMin = 0, rawMax = 100;
-        if (!ReadDdcBrightness(physList[i].hPhysicalMonitor, pct, rawMin, rawMax) && target && target->internal)
+        bool lowLevel = false;
+        if (!ReadDdcBrightness(physList[i].hPhysicalMonitor, pct, rawMin, rawMax, lowLevel) && target && target->internal)
             continue; // a built-in screen is WMI's to set
 
         ++displayNum;
@@ -392,6 +428,7 @@ void CollectDdcForMonitor(const MonitorEnumEntry& m, const std::vector<CcdTarget
         item.rawMin = rawMin;
         item.rawMax = rawMax;
         item.physicalIndex = i;
+        item.ddcLowLevel = lowLevel;
         item.id = (target && !target->devicePath.empty() ? target->devicePath : std::wstring(L"ddc|") + m.info.szDevice) + L"#" + std::to_wstring(i);
         item.name = ResolveDisplayFriendlyName(target, physList[i].szPhysicalMonitorDescription, displayNum);
         out.push_back(std::move(item));
@@ -461,6 +498,11 @@ bool WriteWmiBrightness(const std::wstring& instanceId, int percent)
 
 } // namespace
 
+bool IsReasonableDdcRange(uint32_t current, uint32_t minVal, uint32_t maxVal)
+{
+    return maxVal > minVal && (maxVal - minVal) <= 1000 && current >= minVal && current <= maxVal;
+}
+
 int NormalizeBrightness(uint32_t current, uint32_t minVal, uint32_t maxVal)
 {
     if (maxVal <= minVal)
@@ -506,8 +548,47 @@ int AggregateBrightness(const std::vector<DisplayBrightness>& displays)
     return -1;
 }
 
+bool DisplayBrightnessCache::HasFreshTargets(uint64_t nowMs, uint64_t ttlMs) const
+{
+    return valid && nowMs >= populatedAtMs && (nowMs - populatedAtMs) < ttlMs;
+}
+
+void DisplayBrightnessCache::Store(std::vector<DisplayBrightness> next, uint64_t nowMs, uint64_t expectedGeneration)
+{
+    if (expectedGeneration != generation)
+        return;
+    targets = std::move(next);
+    populatedAtMs = nowMs;
+    valid = true;
+}
+
+void DisplayBrightnessCache::UpdateBrightness(int percent)
+{
+    if (!valid)
+        return;
+    const int clamped = std::clamp(percent, 0, 100);
+    for (DisplayBrightness& d : targets) {
+        if (d.brightness >= 0)
+            d.brightness = clamped;
+    }
+}
+
+void DisplayBrightnessCache::Invalidate()
+{
+    targets.clear();
+    populatedAtMs = 0;
+    valid = false;
+    ++generation;
+}
+
 std::vector<DisplayBrightness> QueryDisplayBrightnesses()
 {
+    uint64_t startGen = 0;
+    {
+        std::lock_guard lock(g_brightnessCacheMutex);
+        startGen = g_brightnessCache.generation;
+    }
+
     std::vector<CcdTarget> ccdTargets = CollectCcdTargets();
     std::vector<DisplayBrightness> out = QueryWmiDisplays(ccdTargets);
     const std::vector<MonitorEnumEntry> monitors = EnumerateActiveMonitors();
@@ -537,7 +618,34 @@ std::vector<DisplayBrightness> QueryDisplayBrightnesses()
         return a.physicalIndex < b.physicalIndex;
     });
     NumberSameNames(out);
+
+    {
+        std::lock_guard lock(g_brightnessCacheMutex);
+        g_brightnessCache.Store(out, GetTickCount64(), startGen);
+    }
     return out;
+}
+
+std::vector<DisplayBrightness> QueryCachedDisplayBrightnesses(bool forceRefresh)
+{
+    if (!forceRefresh) {
+        std::lock_guard lock(g_brightnessCacheMutex);
+        if (g_brightnessCache.HasFreshTargets(GetTickCount64()))
+            return g_brightnessCache.targets;
+    }
+    return QueryDisplayBrightnesses();
+}
+
+void InvalidateDisplayBrightnessCache()
+{
+    std::lock_guard lock(g_brightnessCacheMutex);
+    g_brightnessCache.Invalidate();
+}
+
+void UpdateCachedDisplayBrightness(int percent)
+{
+    std::lock_guard lock(g_brightnessCacheMutex);
+    g_brightnessCache.UpdateBrightness(percent);
 }
 
 bool SetDisplayBrightness(const DisplayBrightness& display, int percent)
@@ -557,7 +665,7 @@ bool SetDisplayBrightness(const DisplayBrightness& display, int percent)
         const auto& items = guard.Items();
         if (display.physicalIndex >= items.size())
             return false;
-        return WriteDdcBrightness(items[display.physicalIndex].hPhysicalMonitor, clamped, display.rawMin, display.rawMax);
+        return WriteDdcBrightness(items[display.physicalIndex].hPhysicalMonitor, clamped, display.rawMin, display.rawMax, display.ddcLowLevel);
     }
     return false;
 }

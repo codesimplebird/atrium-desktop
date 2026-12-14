@@ -36,6 +36,7 @@
 #include <appmodel.h>
 #include <dbt.h>
 #include <windowsx.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <cmath>
@@ -84,8 +85,7 @@ void OnImeSample(ImeWatcher::Sample& sample)
         return;
     const std::wstring glyph = ImeGlyph(shown);
     ForBars([&](Bar& bar) { bar.SetIme(glyph); });
-    if (g_app.menuBar)
-        g_app.menuBar->SetIme(glyph);
+    ForMenuBars([&](MenuBar& bar) { bar.SetIme(glyph); });
     if (changed) {
         Log(L"ime: %s (layout %08lX)", glyph.c_str(), shown.layout);
         ShowImeBubble(sample.foreground, shown);
@@ -146,7 +146,11 @@ void HandleTrayCallback(WPARAM w, LPARAM l)
     }
     case NIN_SELECT:
     case NIN_KEYSELECT:
-    case WM_LBUTTONDBLCLK: OpenSettings(); return;
+    case WM_LBUTTONDBLCLK:
+        if (g_app.widgets)
+            g_app.widgets->ClearAddTarget();
+        OpenSettings();
+        return;
     default: break;
     }
 }
@@ -205,18 +209,31 @@ std::map<DWORD, ULONGLONG>& RecentQqFlashes()
     return flashes;
 }
 
-DWORD ParseQqKeyPid(std::wstring_view key)
+bool IsPidAlive(DWORD pid)
 {
-    const size_t pos = key.rfind(L"#pid:");
-    if (pos == std::wstring_view::npos || pos + 5 >= key.size())
-        return 0;
-    DWORD pid = 0;
-    for (size_t i = pos + 5; i < key.size(); ++i) {
-        if (key[i] < L'0' || key[i] > L'9')
-            return 0;
-        pid = pid * 10 + DWORD(key[i] - L'0');
+    if (pid == 0)
+        return true;
+    HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!proc)
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    const bool alive = WaitForSingleObject(proc, 0) == WAIT_TIMEOUT;
+    CloseHandle(proc);
+    return alive;
+}
+
+void PruneDeadMessengerPids(ULONGLONG now)
+{
+    auto& flashes = RecentQqFlashes();
+    for (auto it = flashes.begin(); it != flashes.end();)
+        it = (now - it->second > 30000 || !IsPidAlive(it->first)) ? flashes.erase(it) : std::next(it);
+    for (auto it = g_app.messengerSources.begin(); it != g_app.messengerSources.end();) {
+        if (it->first.second != 0 && !IsPidAlive(it->first.second)) {
+            g_app.alerts.Cancel(it->first.first, it->first.second);
+            it = g_app.messengerSources.erase(it);
+        } else {
+            ++it;
+        }
     }
-    return pid;
 }
 
 std::wstring QqAccountLabelFromTip(std::wstring_view tip)
@@ -281,13 +298,12 @@ void CollectQqTaskCandidates(std::vector<QqCandidate>& out, const std::map<DWORD
         return;
     for (const TaskItem& t : g_app.tasks->Snapshot()) {
         const PinnedApp pin = g_app.tasks->PinFor(t.key);
-        const size_t pidTag = t.key.rfind(L"#pid:");
-        const std::wstring baseKey = pidTag == std::wstring::npos ? t.key : t.key.substr(0, pidTag);
+        const std::wstring baseKey(StripTaskKeyPid(t.key));
         const bool isQq = MessengerOfProgram(baseKey) == Messenger::QQ || MessengerOfProgram(pin.path) == Messenger::QQ ||
                           (!t.windows.empty() && MessengerOfProgram(ProgramOf(t.windows.front())) == Messenger::QQ);
         if (!isQq)
             continue;
-        if (const DWORD keyPid = ParseQqKeyPid(t.key); keyPid != 0) {
+        if (const DWORD keyPid = ParseTaskKeyPid(t.key); keyPid != 0) {
             QqCandidate& c = UpsertQqCandidate(out, recent, keyPid);
             if (c.windowTitle.empty())
                 c.windowTitle = t.name;
@@ -453,8 +469,7 @@ void HandleStatusMessage(LPARAM l)
         return;
     ForBars([&](Bar& bar) { bar.SetStatus(*status); });
     g_app.control->SetStatus(*status), g_app.start->SetStatus(*status), g_app.widgets->SetStatus(*status);
-    if (g_app.menuBar)
-        g_app.menuBar->SetStatus(*status);
+    ForMenuBars([&](MenuBar& bar) { bar.SetStatus(*status); });
 }
 
 LRESULT HandleAddWidgetMessage(WPARAM w, LPARAM l)
@@ -500,6 +515,7 @@ void HandleTrayIconsMessage(HWND h, WPARAM w)
             Notice notice;
             notice.source = L"atrium";
             notice.app = L"Atrium";
+            notice.countUnread = false;
             notice.title = Tr(w == 2 ? L"Use the Windows notification area" : L"Windows notification area is unavailable");
             notice.body = Tr(w == 2 ? L"Select the icon in the Windows hidden icons panel." :
                                       L"Temporarily turn off Hide system taskbar, open the hidden icons panel, and try again.");
@@ -507,10 +523,10 @@ void HandleTrayIconsMessage(HWND h, WPARAM w)
         }
         return;
     }
+    SyncRemoteCompatibility();
     if (g_app.trayPanel)
         g_app.trayPanel->Refresh();
-    if (g_app.menuBar)
-        g_app.menuBar->TrayChanged();
+    ForMenuBars([](MenuBar& bar) { bar.TrayChanged(); });
     struct FlashingKey {
         std::wstring hostKey;
         DWORD pid = 0;
@@ -604,27 +620,54 @@ void HandleUsbMessage()
     g_app.notes->Post(std::move(notice));
 }
 
+void HandleStatusTimer()
+{
+    if (g_app.rustDesk.releaseAt)
+        SyncRemoteCompatibility();
+    std::erase_if(g_app.drainingBars, [](const auto& bar) { return bar->WaitStopRendering(0); });
+    if (!g_app.trayAdded)
+        AddTrayIcon();
+    if (g_app.guard && WaitForSingleObject(g_app.guard, 0) == WAIT_OBJECT_0) {
+        Log(L"guard: it went away; started again");
+        EnsureGuard(g_app.guard);
+    }
+    if (!g_app.gamePause.paused)
+        UpdateStatus();
+    ApplyTrayHostSetting(g_app.tray.get(), g_app.displaySettings.trayHost && g_app.shellReady); // one that failed is tried again
+    if (g_app.chrome)
+        g_app.chrome->Enforce();
+    static ULONGLONG lastPruneAt = 0;
+    const ULONGLONG now = GetTickCount64();
+    if ((!g_app.messengerSources.empty() || !RecentQqFlashes().empty()) && now - lastPruneAt >= 30000) {
+        lastPruneAt = now;
+        PruneDeadMessengerPids(now);
+    }
+    SyncGamePause(false, true);
+}
+
 bool HandleHostTimer(HWND h, WPARAM w)
 {
-    if (w == kReadyTimer)
-        return TrySignalReadyEvent(h), true;
-    if (w == kStatusTimer) {
-        std::erase_if(g_app.drainingBars, [](const auto& bar) { return bar->WaitStopRendering(0); });
-        if (!g_app.trayAdded)
-            AddTrayIcon();
-        if (g_app.guard && WaitForSingleObject(g_app.guard, 0) == WAIT_OBJECT_0) {
-            Log(L"guard: it went away; started again");
-            EnsureGuard(g_app.guard);
+    if (w == kCaptureResumeTimer) {
+        KillTimer(h, kCaptureResumeTimer);
+        if (g_app.bar && g_app.displaysReady) {
+            Log(L"core: refreshing capture after resume or unlock");
+            ForBars([](Bar& bar) { bar.RestartCapture(); });
         }
-        if (!g_app.gamePause.paused)
-            UpdateStatus();
-        if (ShouldRetryTrayStopNow(g_app.trayStopHandoff, GetTickCount64()))
-            ApplyShellSettings(g_app.displaySettings);
-        if (g_app.chrome)
-            g_app.chrome->Enforce();
-        SyncGamePause(false, true);
         return true;
     }
+    if (w == kReadyTimer)
+        return TrySignalReadyEvent(h), true;
+    if (w == kUuTimer) {
+        if (g_app.pollUu && !g_app.gamePause.paused && !g_app.gamePauseUpdating) {
+            const bool previous = g_app.uu.active;
+            if (g_app.uu.Update(UuWindows::Present(), GetTickCount64()) != previous)
+                Log(L"core: UU indicator %s", g_app.uu.active ? L"on" : L"off");
+            SyncRemoteCompatibility();
+        }
+        return true;
+    }
+    if (w == kStatusTimer)
+        return HandleStatusTimer(), true;
     if (w == kMessengerTimer) {
         KillTimer(h, kMessengerTimer);
         bool waiting = false;
@@ -677,6 +720,7 @@ void HandlePowerBroadcast(WPARAM w, LPARAM l)
 
 void HandleDisplayOrDpiMessage(HWND h)
 {
+    InvalidateCachedDisplays();
     if (!g_app.displaysReady)
         return;
     if (g_app.gamePause.paused) {
@@ -686,8 +730,6 @@ void HandleDisplayOrDpiMessage(HWND h)
     if (g_app.chrome)
         g_app.chrome->Enforce();
     SyncDisplayBars(g_app.displaySettings, true);
-    if (g_app.menuBar)
-        g_app.menuBar->RefreshDisplays();
     SetTimer(h, kDisplaySettleTimer, 2000, nullptr);
     UpdateDesktopMonitor(true);
 }
@@ -695,6 +737,7 @@ void HandleDisplayOrDpiMessage(HWND h)
 void HandleSettingChangeMessage(WPARAM w)
 {
     if (w == SPI_SETWORKAREA && g_app.displaysReady) {
+        InvalidateCachedDisplays();
         if (g_app.gamePause.paused) {
             g_app.displayChangedWhilePaused = true;
             return;
@@ -706,6 +749,10 @@ void HandleSettingChangeMessage(WPARAM w)
 
 void HandleCloseMessage(HWND h)
 {
+    // Stop display-change re-registration and release Atrium's AppBars before restoring the
+    // Windows taskbar so Explorer never sees both reservations stacked (#449).
+    g_app.displaysReady = false;
+    ReleaseAllAppBars();
     if (g_app.chrome)
         g_app.chrome->RestoreForExit();
     DestroyWindow(h);
@@ -715,6 +762,8 @@ void HandleEndSessionMessage(WPARAM w)
 {
     if (w) {
         Log(L"core: session ending");
+        g_app.displaysReady = false;
+        ReleaseAllAppBars();
         if (g_app.chrome)
             g_app.chrome->RestoreForExit();
     }
@@ -722,14 +771,31 @@ void HandleEndSessionMessage(WPARAM w)
 
 void HandleDestroyMessage()
 {
+    WTSUnRegisterSessionNotification(g_app.host);
+    g_app.openSettingsQueue.DetachAndClear();
     if (g_app.brightnessNotify)
         UnregisterPowerSettingNotification(g_app.brightnessNotify);
     if (g_app.usbNotify)
         UnregisterDeviceNotification(g_app.usbNotify);
-    RemoveTrayIcon(), PostQuitMessage(0);
+    RemoveTrayIcon();
+    g_app.host = nullptr;
+    PostQuitMessage(0);
 }
 
 } // namespace
+
+void ReleaseAllAppBars()
+{
+    if (g_app.menuBar)
+        g_app.menuBar->ReleaseAppBar();
+    for (auto& bar : g_app.secondaryMenuBars)
+        if (bar)
+            bar->ReleaseAppBar();
+    ForBars([](Bar& bar) { bar.ReleaseAppBar(); });
+    for (auto& bar : g_app.drainingBars)
+        if (bar)
+            bar->ReleaseAppBar();
+}
 
 // The chat apps' own switches (Settings ▸ Notifications ▸ Sources); other apps' Windows
 // notifications follow notifyListener.
@@ -826,8 +892,7 @@ void HandleTaskbarCreated()
     if (g_app.widgets)
         g_app.widgets->OnShellRestart();
     ForBars([](Bar& bar) { bar.OnTaskbarCreated(); });
-    if (g_app.menuBar)
-        g_app.menuBar->OnTaskbarCreated();
+    ForMenuBars([](MenuBar& bar) { bar.OnTaskbarCreated(); });
 }
 
 bool HandleUiAndStatusMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& result)
@@ -836,7 +901,16 @@ bool HandleUiAndStatusMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& resul
     switch (m) {
     case WM_UPDATE_READY: HandleUpdateReadyMessage(); return true;
     case WM_TRAY: HandleTrayCallback(w, l); return true;
-    case WM_OPEN_SETTINGS: OpenSettings(); return true;
+    case WM_OPEN_SETTINGS:
+    case WM_OPEN_SETTINGS_QUEUED:
+        return DispatchOpenSettingsMessage(m, g_app.openSettingsQueue, [](bool quiet, const wchar_t* target) {
+            if (g_app.widgets)
+                g_app.widgets->ClearAddTarget();
+            if (quiet)
+                OpenSettingsQuiet(target);
+            else
+                OpenSettings(target);
+        });
     case WM_IME_STATE:
         if (auto sample = TakePosted<ImeWatcher::Sample>(l))
             OnImeSample(*sample);
@@ -856,7 +930,7 @@ bool HandleUiAndStatusMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& resul
     case WM_ATRIUM_SETTINGS: ApplySettings(g_app.server->Current()); return true;
     case WM_ATRIUM_SERVER_READY: TrySignalReadyEvent(h); return true;
     case WM_ATRIUM_AGENT_DRAG_OVER: HandleAgentDragOverMessage(w); return true;
-    case WM_ATRIUM_AGENT_DRAG_LEAVE: HandleAgentDragLeaveMessage(w); return true;
+    case WM_ATRIUM_AGENT_DRAG_LEAVE: HandleAgentDragLeaveMessage(); return true;
     case WM_ATRIUM_AGENT_DROP_FILES: HandleAgentDropFilesMessage(l); return true;
     case WM_LISTENER_ACCESS: ApplyShellSettings(g_app.displaySettings); return true;
     case WM_GAME_WATCH: SyncGamePause(); return true;
@@ -870,8 +944,15 @@ bool HandleSystemAndLifecycleMessage(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT
     result = 0;
     switch (m) {
     case WM_POWERBROADCAST:
+        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND)
+            SetTimer(h, kCaptureResumeTimer, 1000, nullptr);
         HandlePowerBroadcast(w, l);
         result = TRUE;
+        return true;
+    case WM_WTSSESSION_CHANGE:
+        // DXGI may still have no outputs on the lock screen when the resume timer fires (#425).
+        if (w == WTS_SESSION_UNLOCK)
+            SetTimer(h, kCaptureResumeTimer, 1000, nullptr);
         return true;
     case WM_DEVICECHANGE:
         if (HandleDeviceBroadcast(w, l)) {

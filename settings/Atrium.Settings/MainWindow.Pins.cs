@@ -265,8 +265,8 @@ public sealed partial class MainWindow
         button.IsEnabled = false;
         List<PickedApp>? picked;
         try { picked = await _client.PickAppsAsync("dock"); }
-        finally { if (!_updatesClosed && !_session.Closed) button.IsEnabled = true; }
-        if (_updatesClosed || _session.Closed) return;
+        finally { if (!_session.Closed) button.IsEnabled = true; }
+        if (_session.Closed) return;
         PinVm? lastAdded = null;
         bool limitHit = false;
         foreach (var app in picked ?? [])
@@ -302,7 +302,7 @@ public sealed partial class MainWindow
             CloseButtonText = Loc.T("Cancel"),
             DefaultButton = ContentDialogButton.Close,
         };
-        if (await AskAsync(dialog) != ContentDialogResult.Primary) return;
+        if (await AskAsync(dialog) != ContentDialogResult.Primary || _session.Closed) return;
         CurrentSettings.Pins = CoreClient.ImportTaskbarPins();
         RebuildPins();
         Changed();

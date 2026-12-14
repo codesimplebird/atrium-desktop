@@ -10,6 +10,8 @@
 
 #include <bcrypt.h>
 #include <gtest/gtest.h>
+#include <windows.h>
+#include <winsqlite/winsqlite3.h>
 
 #include <array>
 #include <cstring>
@@ -272,29 +274,29 @@ TEST(MessengersTest, WeChatThrottle)
     {
         WeChatThrottleInput in{WeChatBusyState::ForegroundShown, false, 0, 5000, 1000, 0, false, false, 0};
         const auto out = EvaluateWeChatThrottle(in);
-        EXPECT_TRUE(out.waitMs == 0 && out.nextSampledWhileBusy && !out.clearReadingAndBaseline) << "initial foreground sample reads immediately";
+        EXPECT_TRUE(out.waitMs == 0 && out.nextSampledWhileBusy) << "initial foreground sample reads immediately";
     }
     // ForegroundShown with unread == 0 stays blocked when held rows already exist.
     {
         WeChatThrottleInput in{WeChatBusyState::ForegroundShown, true, 0, 5000, 1000, 0, true, false, 0};
         const auto out = EvaluateWeChatThrottle(in);
-        EXPECT_TRUE(out.waitMs == 1000 && out.clearReadingAndBaseline) << "foreground with zero unread does not poll UIA";
+        EXPECT_EQ(out.waitMs, 1000u) << "foreground with zero unread does not poll UIA";
     }
     // ForegroundShown with unread > 0 debounces at 2s so reading inside WeChat clears Atrium's badge.
     {
         WeChatThrottleInput soon{WeChatBusyState::ForegroundShown, true, 3, 2500, 1000, 0, true, false, 0};
         const auto waitSoon = EvaluateWeChatThrottle(soon);
-        EXPECT_TRUE(waitSoon.waitMs == 500 && waitSoon.clearReadingAndBaseline) << "foreground unread read debounces until 2s";
+        EXPECT_EQ(waitSoon.waitMs, 500u) << "foreground unread read debounces until 2s";
 
         WeChatThrottleInput due{WeChatBusyState::ForegroundShown, true, 3, 3000, 1000, 0, true, false, 0};
         const auto allowDue = EvaluateWeChatThrottle(due);
-        EXPECT_TRUE(allowDue.waitMs == 0 && allowDue.clearReadingAndBaseline) << "foreground unread read proceeds after 2s";
+        EXPECT_EQ(allowDue.waitMs, 0u) << "foreground unread read proceeds after 2s";
     }
     // Modal dialogs stay blocked even when unread > 0.
     {
         WeChatThrottleInput dlg{WeChatBusyState::Dialog, true, 3, 5000, 1000, 0, true, false, 0};
         const auto out = EvaluateWeChatThrottle(dlg);
-        EXPECT_TRUE(out.waitMs == 1000 && out.clearReadingAndBaseline) << "dialog state never polls UIA";
+        EXPECT_EQ(out.waitMs, 1000u) << "dialog state never polls UIA";
     }
     // Cool-down break transitions and throttle bypass.
     {
@@ -307,8 +309,7 @@ TEST(MessengersTest, WeChatThrottle)
 
         WeChatThrottleInput enter{WeChatBusyState::ForegroundShown, true, 3, 1500, 1000, 0, true, false, 0, true};
         const auto enterOut = EvaluateWeChatThrottle(enter);
-        EXPECT_TRUE(enterOut.waitMs == 0 && enterOut.nextSampledWhileBusy && enterOut.clearReadingAndBaseline)
-            << "breakCooldown bypasses 2s wait on ForegroundShown";
+        EXPECT_TRUE(enterOut.waitMs == 0 && enterOut.nextSampledWhileBusy) << "breakCooldown bypasses 2s wait on ForegroundShown";
 
         WeChatThrottleInput leave{WeChatBusyState::None, true, 3, 1500, 1000, 1700, true, false, 0, true};
         const auto leaveOut = EvaluateWeChatThrottle(leave);
@@ -317,14 +318,34 @@ TEST(MessengersTest, WeChatThrottle)
         // #190: ForegroundShown with unread==0 keeps 1000 ms wait and 0 polls even on breakCooldown.
         WeChatThrottleInput fgZeroBreak{WeChatBusyState::ForegroundShown, true, 0, 1500, 1000, 0, true, false, 0, true};
         const auto fgZeroBreakOut = EvaluateWeChatThrottle(fgZeroBreak);
-        EXPECT_TRUE(fgZeroBreakOut.waitMs == 1000 && fgZeroBreakOut.clearReadingAndBaseline)
-            << "#190: ForegroundShown with unread==0 keeps 1000 ms wait and zero UIA polls on breakCooldown";
+        EXPECT_EQ(fgZeroBreakOut.waitMs, 1000u) << "#190: ForegroundShown with unread==0 keeps 1000 ms wait and zero UIA polls on breakCooldown";
 
-        // #190: None 300 ms cooldown wait keeps !clearReadingAndBaseline.
+        // #190: None 300 ms cooldown wait delays polling until cooldown expires.
         WeChatThrottleInput noneCooldown{WeChatBusyState::None, true, 0, 1100, 1000, 1300, false, false, 0, false};
         const auto noneCooldownOut = EvaluateWeChatThrottle(noneCooldown);
-        EXPECT_TRUE(noneCooldownOut.waitMs == 200 && !noneCooldownOut.clearReadingAndBaseline) << "#190: None 300 ms cooldown keeps !clearReadingAndBaseline";
+        EXPECT_EQ(noneCooldownOut.waitMs, 200u) << "#190: None 300 ms cooldown delays until expiry";
     }
+}
+
+TEST(MessengersTest, TraeCnNoticeReusesProjectWindow)
+{
+    const auto id = FoldCase(L"ByteDance.TraeCN");
+    const bool match = NoticeMatchesExecutable(id, LR"(C:\Apps\Trae CN\Trae CN.exe)");
+    ASSERT_TRUE(match);
+    EXPECT_EQ(ChooseNoticeAppRoute({.hasAppWindow = match}, id), NoticeAppRoute::ShowAppWindow);
+    EXPECT_EQ(ChooseNoticeAppRoute({.hasTrayIcon = true, .trayFlashing = true, .hasAppWindow = match}, id), NoticeAppRoute::ShowAppWindow);
+    EXPECT_EQ(ChooseNoticeAppRoute({.hasMatchingTitleWindow = true, .hasAppWindow = match}, id), NoticeAppRoute::ActivateTitleWindow);
+    EXPECT_EQ(ChooseNoticeAppRoute({.hasTrayIcon = true}, id), NoticeAppRoute::ClickTrayIcon);
+    EXPECT_EQ(ChooseNoticeAppRoute({}, id), NoticeAppRoute::ShellOpen);
+    EXPECT_FALSE(NoticeMatchesExecutable(id, L"Trae.exe"));
+    EXPECT_FALSE(NoticeMatchesExecutable(L"other.traecn", L"Trae CN.exe"));
+    EXPECT_TRUE(NoticeMatchesExecutable(L"hyperdown", L"Hyperdown.exe"));
+    EXPECT_TRUE(NoticeMatchesExecutable(L"msedge.userdata.profile1", LR"(C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe)"));
+    EXPECT_TRUE(
+        NoticeMatchesExecutable(L"microsoft.microsoftedge.stable_8wekyb3d8bbwe!app", LR"(C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe)"));
+    EXPECT_FALSE(NoticeMatchesExecutable(L"msedge._crx_abcdefgh", LR"(C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe)"));
+    EXPECT_TRUE(NoticeMatchesExecutable(L"chrome.userdata.default", LR"(C:\Program Files\Google\Chrome\Application\chrome.exe)"));
+    EXPECT_FALSE(NoticeMatchesExecutable(L"chrome._crx_abcdefgh", LR"(C:\Program Files\Google\Chrome\Application\chrome.exe)"));
 }
 
 TEST(MessengersTest, NoticeRouting)
@@ -398,79 +419,189 @@ TEST(MessengersTest, MsixNoticeMatching)
 
 TEST(MessengersTest, WpnWatcherHelpers)
 {
-    EXPECT_EQ(kWpnSelfEchoMs, 400u) << "#246: self-echo guard is 400 ms";
+    EXPECT_EQ(kWpnSelfEchoMs, 2000u) << "#397: self-echo guard is 2000 ms";
     EXPECT_TRUE(IsWpnDatabaseFile(L"wpndatabase.db") && IsWpnDatabaseFile(L"WPNDATABASE.DB-WAL") && IsWpnDatabaseFile(L"sub\\wpndatabase.db-journal"))
         << "#246: IsWpnDatabaseFile recognizes WPN SQLite database files";
     EXPECT_TRUE(!IsWpnDatabaseFile(L"wpndatabase.db-shm") && !IsWpnDatabaseFile(L"wpndatabase.db.tmp") && !IsWpnDatabaseFile(L"other.db"))
         << "#246: IsWpnDatabaseFile ignores shm and unrelated files";
 
-    EXPECT_TRUE(WpnNoOpBackoffMs(0) == kWpnSelfEchoMs && WpnNoOpBackoffMs(1) == 5000 && WpnNoOpBackoffMs(2) == 15000 && WpnNoOpBackoffMs(3) == 45000 &&
-                WpnNoOpBackoffMs(4) == 120000 && WpnNoOpBackoffMs(8) == 120000)
-        << "#246: WpnNoOpBackoffMs grows and caps exponential suppression";
     EXPECT_TRUE(WpnFailureBackoffMs(0) == 0 && WpnFailureBackoffMs(1) == 1000 && WpnFailureBackoffMs(2) == 2000 && WpnFailureBackoffMs(7) == 60000 &&
                 WpnFailureBackoffMs(50) == 60000)
         << "#295: a failed read waits a second, doubling up to a minute";
     EXPECT_TRUE(ShouldLogWpnFailure(1) && ShouldLogWpnFailure(3) && !ShouldLogWpnFailure(4) && ShouldLogWpnFailure(100)) << "#295: failures logged sparingly";
 
-    int streak = 0;
-    EXPECT_TRUE(NextWpnSuppressUntil(1000, 0, true, false, streak) == 6000 && streak == 1) << "#246: first no-op dir trigger backs off 5s";
-    EXPECT_TRUE(NextWpnSuppressUntil(10000, 6000, true, false, streak) == 25000 && streak == 2) << "#246: second no-op dir trigger backs off 15s";
-    EXPECT_TRUE(NextWpnSuppressUntil(30000, 25000, true, true, streak) == 30000 + kWpnSelfEchoMs && streak == 0)
-        << "#246: changed poll resets backoff streak and sets self-echo guard";
-    streak = 2;
-    EXPECT_TRUE(NextWpnSuppressUntil(40000, 50000, false, false, streak) == 50000 && streak == 2)
-        << "#246: fallback poll inside suppression window preserves dir no-op streak";
-    EXPECT_TRUE(NextWpnSuppressUntil(50000, 50000, false, false, streak) == 50000 + kWpnSelfEchoMs && streak == 0)
-        << "#246: quiet fallback poll at suppression expiry resets dir no-op streak";
-    streak = 4;
-    EXPECT_TRUE(NextWpnSuppressUntil(340000, 50000, false, false, streak) == 340000 + kWpnSelfEchoMs && streak == 0)
-        << "#246: quiet fallback poll after suppression expiry resets dir no-op streak";
-
-    const WpnWatchErrorAction pending = ClassifyWpnWatchError(ERROR_IO_INCOMPLETE);
-    EXPECT_TRUE(pending.keepPending && !pending.reissue && !pending.close && !pending.rescanNeeded) << "#246: ERROR_IO_INCOMPLETE keeps watch pending";
-    const WpnWatchErrorAction enumDir = ClassifyWpnWatchError(ERROR_NOTIFY_ENUM_DIR);
-    EXPECT_TRUE(!enumDir.keepPending && enumDir.reissue && !enumDir.close && enumDir.rescanNeeded)
-        << "#246: ERROR_NOTIFY_ENUM_DIR reissues watch and forces rescan";
-    const WpnWatchErrorAction fatal = ClassifyWpnWatchError(ERROR_ACCESS_DENIED);
-    EXPECT_TRUE(!fatal.keepPending && !fatal.reissue && fatal.close && !fatal.rescanNeeded) << "#246: fatal watch error closes watcher without rescan";
-
     EXPECT_EQ(NextWpnWaitMs(1000, true, true, 1200, 500, false), 200u) << "#246: pending debounced dir poll waits until due tick";
     EXPECT_EQ(NextWpnWaitMs(1500, true, true, 1200, 500, false), 0u) << "#246: overdue pending dir poll runs immediately";
     EXPECT_EQ(NextWpnWaitMs(10000, true, false, 0, 9000, false), kWpnIdleFallbackMs - 1000) << "#246: idle watch uses 5m fallback";
-    EXPECT_EQ(NextWpnWaitMs(10000, true, false, 0, 9000, true), kWpnRecentFallbackMs - 1000) << "#246: active-toast watch uses 30s fallback";
-    EXPECT_EQ(NextWpnWaitMs(10000, false, false, 0, 9000, false), kWpnNoWatchPollMs - 1000) << "#246: inactive watch uses 5s fallback";
+    EXPECT_EQ(NextWpnWaitMs(10000, true, false, 0, 9000, true), kWpnRecentFallbackMs - 1000) << "#246: active-toast watch uses 60s fallback";
+    EXPECT_EQ(NextWpnWaitMs(10000, false, false, 0, 9000, false), kWpnNoWatchPollMs - 1000) << "#246: inactive watch uses 15s fallback";
+}
 
-    // P2-5: WPN overflow rescan (ERROR_NOTIFY_ENUM_DIR or 0-byte completion) bypasses dir suppression without inflating noOpStreak.
-    const WpnWatchConsumeResult zeroCompletion = ClassifyWpnWatchCompletion(0, false);
-    EXPECT_TRUE(!zeroCompletion.dbChanged && zeroCompletion.rescanNeeded) << "P2-5: 0-byte successful completion classifies as rescanNeeded";
-    const WpnWatchConsumeResult sizedCompletion = ClassifyWpnWatchCompletion(64, true);
-    EXPECT_TRUE(sizedCompletion.dbChanged && !sizedCompletion.rescanNeeded) << "P2-5: sized completion preserves dbChanged without rescanNeeded";
+TEST(MessengersTest, SecondToastDuringSelfEcho)
+{
+    const ULONGLONG first = 10000, until = first + kWpnSelfEchoMs;
+    const auto due = WpnChangeDeadline(first + 1000, until, 0);
+    EXPECT_EQ(due, until);
+    EXPECT_EQ(NextWpnWaitMs(first + 1000, true, true, due, first, true), 1000u);
+    EXPECT_EQ(WpnChangeDeadline(until - 10, until, due), due);
+    EXPECT_EQ(WpnChangeDeadline(first + 3000, until, 0), first + 3000 + kWpnDebounceMs);
+}
 
-    WpnPendingDirState suppressed;
-    ApplyWpnWatchConsume(suppressed, sizedCompletion, 1500, 5000);
-    EXPECT_TRUE(!suppressed.hasPendingDirPoll && !suppressed.pendingRescan && suppressed.pendingPollAt == 0)
-        << "P2-5: normal dbChanged inside suppressDirUntil is ignored";
+TEST(MessengersTest, WpnToastSignaturePrecheck)
+{
+    wchar_t tempDir[MAX_PATH] = {};
+    ASSERT_GT(GetTempPathW(MAX_PATH, tempDir), 0u);
+    const std::wstring dbPath = std::wstring(tempDir) + L"atrium_wpn_sig_" + std::to_wstring(GetCurrentProcessId()) + L".db";
+    struct Cleanup {
+        std::wstring path;
+        explicit Cleanup(std::wstring p) : path(std::move(p)) {}
+        Cleanup(const Cleanup&) = delete;
+        Cleanup& operator=(const Cleanup&) = delete;
+        Cleanup(Cleanup&&) = delete;
+        Cleanup& operator=(Cleanup&&) = delete;
+        ~Cleanup()
+        {
+            DeleteFileW(path.c_str());
+            DeleteFileW((path + L"-wal").c_str());
+            DeleteFileW((path + L"-shm").c_str());
+        }
+    } cleanup{dbPath};
+    DeleteFileW(dbPath.c_str());
 
-    ApplyWpnWatchConsume(suppressed, sizedCompletion, 5000, 5000);
-    EXPECT_TRUE(suppressed.hasPendingDirPoll && !suppressed.pendingRescan && suppressed.pendingPollAt == 5000 + kWpnDebounceMs)
-        << "P2-5: normal dbChanged at suppressDirUntil schedules debounced poll";
+    EXPECT_FALSE(ReadWpnToastSignature(L"").has_value());
+    EXPECT_FALSE(ReadWpnToastSignature(dbPath).has_value());
 
-    WpnPendingDirState overflow;
-    ApplyWpnWatchConsume(overflow, zeroCompletion, 1500, 5000);
-    EXPECT_TRUE(overflow.hasPendingDirPoll && overflow.pendingRescan && overflow.pendingPollAt == 1500 + kWpnDebounceMs)
-        << "P2-5: 0-byte overflow rescan inside suppressDirUntil still schedules debounced poll";
-    ApplyWpnWatchConsume(overflow, {.dbChanged = false, .rescanNeeded = enumDir.rescanNeeded}, 1600, 5000);
-    EXPECT_EQ(overflow.pendingPollAt, 1500 + kWpnDebounceMs) << "P2-5: repeated overflow coalesces without pushing pendingPollAt";
-    EXPECT_EQ(NextWpnWaitMs(1500, true, overflow.hasPendingDirPoll, overflow.pendingPollAt, 1000, false), kWpnDebounceMs)
-        << "P2-5: overflow rescan wait uses kWpnDebounceMs when watch remains active";
-    EXPECT_EQ(NextWpnWaitMs(1500, false, overflow.hasPendingDirPoll, overflow.pendingPollAt, 1000, false), kWpnDebounceMs)
-        << "P2-5: overflow rescan wait uses kWpnDebounceMs even when Reissue fails and watcher closes";
+    auto execSql = [&](const char* sql) {
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, dbPath.data(), int(dbPath.size()), nullptr, 0, nullptr, nullptr);
+        ASSERT_GT(needed, 0);
+        std::string utf8(size_t(needed), '\0');
+        ASSERT_GT(WideCharToMultiByte(CP_UTF8, 0, dbPath.data(), int(dbPath.size()), utf8.data(), needed, nullptr, nullptr), 0);
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(utf8.c_str(), &db), SQLITE_OK);
+        char* err = nullptr;
+        const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err);
+        if (err) {
+            ADD_FAILURE() << err;
+            sqlite3_free(err);
+        }
+        EXPECT_EQ(rc, SQLITE_OK);
+        sqlite3_close(db);
+    };
 
-    int rescanStreak = 2;
-    EXPECT_TRUE(NextWpnSuppressUntil(1700, 5000, false, false, rescanStreak) == 5000 && rescanStreak == 2)
-        << "P2-5: no-op overflow rescan inside suppression does not increment noOpStreak";
-    EXPECT_TRUE(NextWpnSuppressUntil(1700, 5000, false, true, rescanStreak) == 1700 + kWpnSelfEchoMs && rescanStreak == 0)
-        << "P2-5: changed overflow rescan resets noOpStreak";
+    execSql(
+        "CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT);"
+        "CREATE TABLE Notification ([Order] INTEGER PRIMARY KEY, Id INTEGER, HandlerId INTEGER, Type TEXT, Payload BLOB, ArrivalTime INT64, DataVersion INT64);"
+        "INSERT INTO NotificationHandler VALUES (1, 'app.a');"
+        "INSERT INTO Notification VALUES (1, 101, 1, 'toast', X'3C746F6173742F3E', 1000, 1);");
+
+    const auto sig1 = ReadWpnToastSignature(dbPath);
+    if (!sig1.has_value()) {
+        ADD_FAILURE() << "expected initial toast signature";
+        return;
+    }
+    EXPECT_EQ(sig1->count, 1);
+
+    // Rewriting NotificationHandler and non-toast rows must not alter the toast signature (#397).
+    execSql("DELETE FROM NotificationHandler;"
+            "INSERT INTO NotificationHandler VALUES (1, 'app.a'), (2, 'app.b');"
+            "INSERT INTO Notification VALUES (2, 102, 2, 'badge', X'3C62616467652F3E', 1001, 1);"
+            "INSERT INTO Notification VALUES (3, 103, 2, 'tile', X'3C74696C652F3E', 1002, 1);");
+    const auto sigAfterHandlerRewrite = ReadWpnToastSignature(dbPath);
+    if (!sigAfterHandlerRewrite.has_value()) {
+        ADD_FAILURE() << "expected signature after handler rewrite";
+        return;
+    }
+    EXPECT_EQ(*sigAfterHandlerRewrite, *sig1);
+
+    // Adding a toast row changes the signature.
+    execSql("INSERT INTO Notification VALUES (4, 104, 1, 'toast', X'3C746F617374322F3E', 1003, 1);");
+    const auto sig2 = ReadWpnToastSignature(dbPath);
+    if (!sig2.has_value()) {
+        ADD_FAILURE() << "expected signature after toast insert";
+        return;
+    }
+    EXPECT_EQ(sig2->count, 2);
+    EXPECT_NE(*sig2, *sig1);
+
+    // Updating a toast payload in place changes the signature even with the same count and Id.
+    execSql("UPDATE Notification SET Payload = X'3C746F6173743275702F3E', DataVersion = 2 WHERE Id = 104;");
+    const auto sig3 = ReadWpnToastSignature(dbPath);
+    if (!sig3.has_value()) {
+        ADD_FAILURE() << "expected signature after toast update";
+        return;
+    }
+    EXPECT_EQ(sig3->count, 2);
+    EXPECT_NE(*sig3, *sig2);
+
+    // Deleting a toast row changes the signature.
+    execSql("DELETE FROM Notification WHERE Id = 104;");
+    const auto sig4 = ReadWpnToastSignature(dbPath);
+    if (!sig4.has_value()) {
+        ADD_FAILURE() << "expected signature after toast delete";
+        return;
+    }
+    EXPECT_EQ(*sig4, *sig1);
+}
+
+TEST(MessengersTest, WpnShmStampDetectsWalCommits)
+{
+    wchar_t tempDir[MAX_PATH] = {};
+    ASSERT_GT(GetTempPathW(MAX_PATH, tempDir), 0u);
+    const std::wstring dbPath = std::wstring(tempDir) + L"atrium_wpn_shm_" + std::to_wstring(GetCurrentProcessId()) + L".db";
+    const std::wstring shmPath = dbPath + L"-shm";
+    struct Cleanup {
+        std::wstring path;
+        explicit Cleanup(std::wstring p) : path(std::move(p)) {}
+        Cleanup(const Cleanup&) = delete;
+        Cleanup& operator=(const Cleanup&) = delete;
+        Cleanup(Cleanup&&) = delete;
+        Cleanup& operator=(Cleanup&&) = delete;
+        ~Cleanup()
+        {
+            DeleteFileW(path.c_str());
+            DeleteFileW((path + L"-wal").c_str());
+            DeleteFileW((path + L"-shm").c_str());
+        }
+    } cleanup{dbPath};
+    DeleteFileW(dbPath.c_str());
+    DeleteFileW((dbPath + L"-wal").c_str());
+    DeleteFileW(shmPath.c_str());
+
+    EXPECT_FALSE(ReadWpnShmStamp(L"").has_value());
+    EXPECT_FALSE(ReadWpnShmStamp(shmPath).has_value());
+
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, dbPath.data(), int(dbPath.size()), nullptr, 0, nullptr, nullptr);
+    ASSERT_GT(needed, 0);
+    std::string utf8(size_t(needed), '\0');
+    ASSERT_GT(WideCharToMultiByte(CP_UTF8, 0, dbPath.data(), int(dbPath.size()), utf8.data(), needed, nullptr, nullptr), 0);
+
+    // Keep one SQLite connection open in WAL mode (like WpnUserService) so -shm persists across commits.
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(utf8.c_str(), &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE T (Id INTEGER PRIMARY KEY, V TEXT);", nullptr, nullptr, nullptr), SQLITE_OK);
+
+    const auto stamp1 = ReadWpnShmStamp(shmPath);
+    ASSERT_TRUE(stamp1.has_value());
+    EXPECT_EQ(ReadWpnShmStamp(shmPath), stamp1);
+
+    ASSERT_EQ(sqlite3_exec(db, "INSERT INTO T VALUES (1, 'toast-1');", nullptr, nullptr, nullptr), SQLITE_OK);
+    const auto stamp2 = ReadWpnShmStamp(shmPath);
+    ASSERT_TRUE(stamp2.has_value());
+    EXPECT_NE(*stamp2, *stamp1);
+    sqlite3_close(db);
+
+    // A torn WAL-index header (copy 1 != copy 2) must be ignored rather than treated as a valid stamp.
+    const std::wstring tornPath = dbPath + L"-torn";
+    HANDLE hf = CreateFileW(tornPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(hf, INVALID_HANDLE_VALUE);
+    std::array<uint8_t, 96> torn{};
+    torn[0] = 1;
+    torn[48] = 2;
+    DWORD written = 0;
+    WriteFile(hf, torn.data(), DWORD(torn.size()), &written, nullptr);
+    CloseHandle(hf);
+    EXPECT_FALSE(ReadWpnShmStamp(tornPath).has_value());
+    DeleteFileW(tornPath.c_str());
 }
 
 TEST(MessengersTest, NoticeSourceGate)
@@ -600,6 +731,31 @@ TEST(MessengersTest, WeChatDbHelpers)
         << "SQLCipher 4 buffer decrypts cleanly";
     EXPECT_TRUE(std::memcmp(decrypted.data(), "SQLite format 3\0", 16) == 0 && decrypted[100] == 0x5A) << "SQLCipher 4 buffer decrypts cleanly";
 
+    auto writeBe32 = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+        p[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        p[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        p[3] = static_cast<uint8_t>(v & 0xFF);
+    };
+    auto finalizeWalChecksums = [&](std::vector<uint8_t>& wal, size_t validFrames, uint32_t magic = 0x377F0682u) {
+        writeBe32(wal.data(), magic);
+        writeBe32(wal.data() + 4, 3007000u);
+        writeBe32(wal.data() + 8, static_cast<uint32_t>(kWeChatDbPageSize));
+        const bool bigEndian = (magic == 0x377F0683u);
+        uint32_t s0 = 0, s1 = 0;
+        UpdateWeChatWalChecksum(wal.data(), 24, bigEndian, s0, s1);
+        writeBe32(wal.data() + 24, s0);
+        writeBe32(wal.data() + 28, s1);
+        constexpr size_t kStride = kWeChatWalFrameHeaderSize + kWeChatDbPageSize;
+        for (size_t i = 0; i < validFrames; ++i) {
+            uint8_t* fh = wal.data() + kWeChatWalHeaderSize + i * kStride;
+            UpdateWeChatWalChecksum(fh, 8, bigEndian, s0, s1);
+            UpdateWeChatWalChecksum(fh + kWeChatWalFrameHeaderSize, kWeChatDbPageSize, bigEndian, s0, s1);
+            writeBe32(fh + 16, s0);
+            writeBe32(fh + 20, s1);
+        }
+    };
+
     std::vector<uint8_t> plainPage2(kWeChatDbPageSize, 0);
     plainPage2[0] = 13;
     plainPage2[42] = 0x77;
@@ -608,11 +764,13 @@ TEST(MessengersTest, WeChatDbHelpers)
     for (size_t i = 0; i < 8; ++i)
         rawWal[16 + i] = static_cast<uint8_t>(0x30 + i);
     rawWal[kWeChatWalHeaderSize + 3] = 2;
+    rawWal[kWeChatWalHeaderSize + 7] = 2; // commit frame: nTruncate == 2
     std::memcpy(rawWal.data() + kWeChatWalHeaderSize + 8, rawWal.data() + 16, 8);
     std::memcpy(rawWal.data() + kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize, encPage2.data(), kWeChatDbPageSize);
     const size_t f1 = kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize + kWeChatDbPageSize;
     rawWal[f1 + 3] = 2;
     rawWal[f1 + 8] = 0xFF;
+    finalizeWalChecksums(rawWal, 1);
     ASSERT_TRUE(MergeEncryptedWalInMemory(decrypted, rawWal, key.data(), false) && decrypted.size() == 2 * kWeChatDbPageSize)
         << "WAL merge applies valid salt frame, skips stale salt, grows pages, and normalizes header 1,1";
     EXPECT_TRUE(decrypted[kWeChatDbPageSize + 42] == 0x77 && decrypted[18] == 1 && decrypted[19] == 1 && decrypted[31] == 2)
@@ -629,7 +787,6 @@ TEST(MessengersTest, WeChatDbHelpers)
     plainPage3Uncommitted[60] = 0x88;
     const std::vector<uint8_t> encTx3 = makeEncryptedPage(3, plainPage3Uncommitted, 0x26, false);
     std::vector<uint8_t> realWal(kWeChatWalHeaderSize + 2 * (kWeChatWalFrameHeaderSize + kWeChatDbPageSize), 0);
-    realWal[0] = 0x37, realWal[1] = 0x7F, realWal[2] = 0x06, realWal[3] = 0x82;
     for (size_t i = 0; i < 8; ++i)
         realWal[16 + i] = static_cast<uint8_t>(0x40 + i);
     realWal[kWeChatWalHeaderSize + 3] = 2;
@@ -640,9 +797,45 @@ TEST(MessengersTest, WeChatDbHelpers)
     realWal[t1 + 3] = 3; // nTruncate == 0 (uncommitted)
     std::memcpy(realWal.data() + t1 + 8, realWal.data() + 16, 8);
     std::memcpy(realWal.data() + t1 + kWeChatWalFrameHeaderSize, encTx3.data(), kWeChatDbPageSize);
+    finalizeWalChecksums(realWal, 2);
     ASSERT_TRUE(MergeEncryptedWalInMemory(txDb, realWal, key.data(), false) && txDb.size() == 2 * kWeChatDbPageSize)
         << "real-magic WAL commits transaction frame and discards uncommitted tail frame";
     EXPECT_TRUE(txDb[kWeChatDbPageSize + 50] == 0x33 && txDb[31] == 2) << "committed page and nTruncate page count applied";
+
+    // Torn WAL tail after a valid committed transaction preserves committed prefix and discards torn tail.
+    {
+        std::vector<uint8_t> tornTailWal = realWal;
+        tornTailWal[t1 + 20] ^= 0xFF; // corrupt trailing frame checksum only
+        std::vector<uint8_t> tornDb = plainPage1;
+        ASSERT_TRUE(MergeEncryptedWalInMemory(tornDb, tornTailWal, key.data(), false) && tornDb.size() == 2 * kWeChatDbPageSize)
+            << "torn WAL tail preserves prior committed transaction";
+        EXPECT_TRUE(tornDb[kWeChatDbPageSize + 50] == 0x33 && tornDb[31] == 2) << "committed prefix applied despite torn tail";
+    }
+
+    // Filtered commit (nTruncate != 0 with zero retained pages) followed by a torn frame still applies lastCommittedPages.
+    {
+        std::vector<uint8_t> skippedCommitPage(kWeChatDbPageSize, 0);
+        skippedCommitPage[0] = 0xAA; // filtered out by ValidWalNonZeroBtreePage
+        const std::vector<uint8_t> encSkipped = makeEncryptedPage(2, skippedCommitPage, 0x31, false);
+        std::vector<uint8_t> truncOnlyWal(kWeChatWalHeaderSize + 2 * (kWeChatWalFrameHeaderSize + kWeChatDbPageSize), 0);
+        for (size_t i = 0; i < 8; ++i)
+            truncOnlyWal[16 + i] = static_cast<uint8_t>(0x80 + i);
+        truncOnlyWal[kWeChatWalHeaderSize + 3] = 2; // pgno == 2
+        truncOnlyWal[kWeChatWalHeaderSize + 7] = 1; // commit marker: nTruncate == 1 page
+        std::memcpy(truncOnlyWal.data() + kWeChatWalHeaderSize + 8, truncOnlyWal.data() + 16, 8);
+        std::memcpy(truncOnlyWal.data() + kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize, encSkipped.data(), kWeChatDbPageSize);
+        const size_t tf1 = kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize + kWeChatDbPageSize;
+        truncOnlyWal[tf1 + 3] = 2;
+        std::memcpy(truncOnlyWal.data() + tf1 + 8, truncOnlyWal.data() + 16, 8);
+        std::memcpy(truncOnlyWal.data() + tf1 + kWeChatWalFrameHeaderSize, encTx2.data(), kWeChatDbPageSize);
+        finalizeWalChecksums(truncOnlyWal, 2);
+        truncOnlyWal[tf1 + 20] ^= 0xFF; // corrupt frame 1 checksum
+        std::vector<uint8_t> shrinkDb(2 * kWeChatDbPageSize, 0);
+        std::memcpy(shrinkDb.data(), plainPage1.data(), kWeChatDbPageSize);
+        ASSERT_TRUE(MergeEncryptedWalInMemory(shrinkDb, truncOnlyWal, key.data(), false))
+            << "filtered-page commit followed by torn frame applies lastCommittedPages";
+        EXPECT_TRUE(shrinkDb.size() == kWeChatDbPageSize && shrinkDb[31] == 1) << "database truncated to verified commit size";
+    }
 
     // WAL commit boundary with plainHeader48: skipped non-btree commit frame still commits earlier pending frames,
     // and valid 4096-byte page-1 header (0x10 0x00) is accepted.
@@ -655,7 +848,6 @@ TEST(MessengersTest, WeChatDbHelpers)
     p48Page1[16] = 0x10, p48Page1[17] = 0x00, p48Page1[100] = 0x6B;
     const std::vector<uint8_t> encP48Page1 = makeEncryptedPage(1, p48Page1, 0x28, true);
     std::vector<uint8_t> p48Wal(kWeChatWalHeaderSize + 3 * (kWeChatWalFrameHeaderSize + kWeChatDbPageSize), 0);
-    p48Wal[0] = 0x37, p48Wal[1] = 0x7F, p48Wal[2] = 0x06, p48Wal[3] = 0x82;
     for (size_t i = 0; i < 8; ++i)
         p48Wal[16 + i] = static_cast<uint8_t>(0x50 + i);
     // Frame 0: page 2 data (uncommitted yet, nTruncate=0)
@@ -674,9 +866,56 @@ TEST(MessengersTest, WeChatDbHelpers)
     p48Wal[pf2 + 7] = 2;
     std::memcpy(p48Wal.data() + pf2 + 8, p48Wal.data() + 16, 8);
     std::memcpy(p48Wal.data() + pf2 + kWeChatWalFrameHeaderSize, encP48Page1.data(), kWeChatDbPageSize);
+    finalizeWalChecksums(p48Wal, 3, 0x377F0683u);
     ASSERT_TRUE(MergeEncryptedWalInMemory(plain48Db, p48Wal, key.data(), true) && plain48Db.size() == 2 * kWeChatDbPageSize)
         << "plainHeader48 WAL commits prior pending page across skipped commit frame and accepts 4096-byte page 1";
     EXPECT_TRUE(plain48Db[kWeChatDbPageSize + 50] == 0x33 && plain48Db[100] == 0x6B) << "plainHeader48 page 2 and page 1 updates applied";
+
+    // WAL validation rejects invalid header checksum, invalid frame checksum, and out-of-bounds pgno/nTruncate.
+    {
+        std::vector<uint8_t> badHdrWal = realWal;
+        badHdrWal[24] ^= 0x01;
+        EXPECT_FALSE(ValidateWeChatWalHeader(badHdrWal.data(), badHdrWal.size()).valid) << "tampered WAL header checksum fails validation";
+        std::vector<uint8_t> untouchedDb = plainPage1;
+        EXPECT_FALSE(MergeEncryptedWalInMemory(untouchedDb, badHdrWal, key.data(), false)) << "tampered WAL header checksum is rejected";
+        EXPECT_EQ(untouchedDb, plainPage1) << "rejected WAL leaves plainDb untouched";
+
+        std::vector<uint8_t> badFrameWal = realWal;
+        badFrameWal[kWeChatWalHeaderSize + 16] ^= 0x80;
+        untouchedDb = plainPage1;
+        EXPECT_FALSE(MergeEncryptedWalInMemory(untouchedDb, badFrameWal, key.data(), false)) << "tampered WAL frame checksum is rejected";
+        EXPECT_EQ(untouchedDb, plainPage1) << "rejected frame checksum leaves plainDb untouched";
+
+        std::vector<uint8_t> badPayloadWal = realWal;
+        badPayloadWal[kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize + 100] ^= 0xFF;
+        untouchedDb = plainPage1;
+        EXPECT_FALSE(MergeEncryptedWalInMemory(untouchedDb, badPayloadWal, key.data(), false)) << "tampered WAL frame payload fails cumulative checksum";
+        EXPECT_EQ(untouchedDb, plainPage1);
+
+        std::vector<uint8_t> oobPgnoWal(kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize + kWeChatDbPageSize, 0);
+        for (size_t i = 0; i < 8; ++i)
+            oobPgnoWal[16 + i] = static_cast<uint8_t>(0x60 + i);
+        writeBe32(oobPgnoWal.data() + kWeChatWalHeaderSize, kWeChatMaxDbPages + 1);
+        writeBe32(oobPgnoWal.data() + kWeChatWalHeaderSize + 4, 2);
+        std::memcpy(oobPgnoWal.data() + kWeChatWalHeaderSize + 8, oobPgnoWal.data() + 16, 8);
+        std::memcpy(oobPgnoWal.data() + kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize, encTx2.data(), kWeChatDbPageSize);
+        finalizeWalChecksums(oobPgnoWal, 1);
+        untouchedDb = plainPage1;
+        EXPECT_FALSE(MergeEncryptedWalInMemory(untouchedDb, oobPgnoWal, key.data(), false)) << "out-of-bounds pgno rejected without OOM resize";
+        EXPECT_EQ(untouchedDb.size(), kWeChatDbPageSize);
+
+        std::vector<uint8_t> oobTruncWal(kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize + kWeChatDbPageSize, 0);
+        for (size_t i = 0; i < 8; ++i)
+            oobTruncWal[16 + i] = static_cast<uint8_t>(0x70 + i);
+        writeBe32(oobTruncWal.data() + kWeChatWalHeaderSize, 2);
+        writeBe32(oobTruncWal.data() + kWeChatWalHeaderSize + 4, 2000000u);
+        std::memcpy(oobTruncWal.data() + kWeChatWalHeaderSize + 8, oobTruncWal.data() + 16, 8);
+        std::memcpy(oobTruncWal.data() + kWeChatWalHeaderSize + kWeChatWalFrameHeaderSize, encTx2.data(), kWeChatDbPageSize);
+        finalizeWalChecksums(oobTruncWal, 1);
+        untouchedDb = plainPage1;
+        EXPECT_FALSE(MergeEncryptedWalInMemory(untouchedDb, oobTruncWal, key.data(), false)) << "out-of-bounds nTruncate rejected without OOM resize";
+        EXPECT_EQ(untouchedDb.size(), kWeChatDbPageSize);
+    }
 
     WeChatContactPolicy friendPolicy{L"Alice Remark", false, false};
     WeChatRow rFriend = BuildWeChatDbRow({L"wxid_abc", 2, L"hello\nworld", 100, L"", 1}, &friendPolicy);
@@ -946,6 +1185,7 @@ TEST(MessengersTest, ChatGptAndAntigravityBadges)
     EXPECT_EQ(BadgeAppOfProgram(L"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe"), BadgeApp::ChatGPT);
     EXPECT_EQ(BadgeAppOfProgram(L"Codex.exe"), BadgeApp::ChatGPT);
     EXPECT_EQ(BadgeAppOfProgram(L"C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"), BadgeApp::Antigravity);
+    EXPECT_EQ(BadgeAppOfProgram(L"C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-0.9.0\\claude.exe"), BadgeApp::Claude);
     EXPECT_EQ(BadgeAppOfProgram(L"chrome.exe"), BadgeApp::None);
     EXPECT_EQ(BadgeAppOfProgram(L"Weixin.exe"), BadgeApp::None);
 
@@ -954,14 +1194,20 @@ TEST(MessengersTest, ChatGptAndAntigravityBadges)
     EXPECT_EQ(BadgeAppOfAumid(L"com.openai.codex"), BadgeApp::ChatGPT);
     EXPECT_EQ(BadgeAppOfAumid(L"electron.app.Antigravity"), BadgeApp::Antigravity);
     EXPECT_EQ(BadgeAppOfAumid(L"Google.AntigravityIDE"), BadgeApp::Antigravity);
+    EXPECT_EQ(BadgeAppOfAumid(L"Claude_pzs8sxrjxfjjc!Claude"), BadgeApp::Claude);
+    EXPECT_EQ(BadgeAppOfAumid(L"com.squirrel.claude.claude"), BadgeApp::Claude);
+    EXPECT_EQ(BadgeAppOfAumid(L"Anthropic.Claude"), BadgeApp::Claude);
 
     EXPECT_EQ(BadgeAppOfNotice(L"windows", L"ChatGPT", L"OpenAI.Codex_2p2nqsd0c76g0!App"), BadgeApp::ChatGPT);
     EXPECT_EQ(BadgeAppOfNotice(L"windows", L"Antigravity", L"electron.app.Antigravity"), BadgeApp::Antigravity);
     EXPECT_EQ(BadgeAppOfNotice(L"windows", L"Antigravity IDE", L""), BadgeApp::Antigravity);
+    EXPECT_EQ(BadgeAppOfNotice(L"windows", L"Claude", L"Claude_pzs8sxrjxfjjc!Claude"), BadgeApp::Claude);
+    EXPECT_EQ(BadgeAppOfNotice(L"windows", L"Claude", L""), BadgeApp::Claude);
     EXPECT_EQ(BadgeAppOfNotice(L"wechat", L"ChatGPT", L""), BadgeApp::None);
 
     EXPECT_EQ(BadgeAppOfKeyOrPin(L"openai.codex_2p2nqsd0c76g0!app#pid:1234", L"", L"OpenAI.Codex_2p2nqsd0c76g0!App"), BadgeApp::ChatGPT);
     EXPECT_EQ(BadgeAppOfKeyOrPin(L"c:\\users\\demo\\appdata\\local\\programs\\antigravity\\antigravity.exe", L"", L""), BadgeApp::Antigravity);
+    EXPECT_EQ(BadgeAppOfKeyOrPin(L"c:\\users\\demo\\appdata\\local\\anthropicclaude\\claude.exe", L"", L""), BadgeApp::Claude);
 
     // AppBadgeTracker counting, toast/flash deduplication, foreground clear, and cap.
     AppBadgeTracker tracker;

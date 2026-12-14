@@ -6,6 +6,7 @@
 #include <oleidl.h>
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace atrium {
@@ -16,6 +17,8 @@ struct DesktopWidgets::Widget {
     int col = 0, row = 0, downCol = 0;
     int savedCol = 0, savedRow = 0;
     bool overflowHidden = false;
+    std::wstring display;
+    bool displayActive = true;
     std::unique_ptr<Surface> surface;
     bool down = false, dragging = false;
     bool hover = false;    // the mouse is over it: the resize grip shows
@@ -36,8 +39,18 @@ struct DesktopWidgets::Widget {
     winrt::com_ptr<IDropTarget> dropTarget;
     std::wstring shelfDragPath;
     bool shelfDragging = false;
+    int shelfPending = -1;   // the gap the pointer rests over, taken after kShelfRestMs
+    double shelfPendingMs = 0;
+    int shelfEdge = 0;       // ShelfDragEdge where the pointer rests, and since when
+    double shelfEdgeMs = 0;
     ULONGLONG photoAt = 0;       // when the photo was last changed
     unsigned photoGen = 0;       // the photo being read
+    struct ShadowCache {
+        winrt::com_ptr<ID2D1Device> device;
+        winrt::com_ptr<ID2D1CommandList> shadow;
+        float w = 0, h = 0, scale = 0;
+    } shadow;
+    std::unordered_set<std::wstring> shelfKeys;
 };
 
 namespace widget_detail {
@@ -46,6 +59,8 @@ inline constexpr float kMargin = 24;
 inline constexpr float kGrip = 30; // DIP: the corner that resizes a widget when dragged
 inline constexpr double kGlideMs = 240;
 inline constexpr UINT_PTR kTickTimer = 1, kGlideTimer = 3, kSafetyTimer = 4, kCaretTimer = 5, kSaveTimer = 6, kRestackFollowupTimer = 7;
+inline constexpr UINT_PTR kShelfDragTimer = 8;
+inline constexpr double kShelfRestMs = 180, kShelfEdgeMs = 450; // as Launchpad's: neighbours slide aside, a page turns
 inline constexpr UINT kCaretMs = 530, kSaveMs = 800;
 inline constexpr UINT kSafetyNormalMs = 3000, kSafetyShowDesktopMs = 250, kFollowupFirstMs = 40, kFollowupSecondMs = 140;
 inline constexpr ULONGLONG kPhotoMs = 10 * 60 * 1000; // a new photo every ten minutes

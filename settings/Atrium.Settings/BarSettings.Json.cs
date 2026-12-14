@@ -46,12 +46,14 @@ internal sealed partial class BarSettings
             ["showDesktop"] = ShowDesktop,
             ["autoWidth"] = AutoWidth,
             ["showRunning"] = ShowRunning,
+            ["launchpad"] = Launchpad,
             ["showLaunchpad"] = ShowLaunchpad,
             ["launchpadMaterial"] = LaunchpadMaterial,
             ["launchpadLayout"] = LaunchpadLayout,
             ["launchpadShortcut"] = LaunchpadShortcut,
             ["launchpadHideLabels"] = LaunchpadHideLabels,
             ["spotlight"] = Spotlight,
+            ["showSpotlight"] = ShowSpotlight,
             ["spotlightShortcut"] = SpotlightShortcut,
             ["showNowPlaying"] = ShowNowPlaying,
             ["nowPlayingShowPaused"] = NowPlayingShowPaused,
@@ -71,6 +73,7 @@ internal sealed partial class BarSettings
             ["barEdge"] = BarEdge,
             ["statusStyle"] = StatusStyle,
             ["menuBar"] = MenuBar,
+            ["menuBarMonochrome"] = MenuBarMonochrome,
             ["menuBarStyle"] = MenuBarStyle,
             ["dockDisplayMode"] = DockDisplayMode,
             ["dockDisplayDelay"] = DockDisplayDelay,
@@ -82,10 +85,12 @@ internal sealed partial class BarSettings
             ["clickWindowPicker"] = ClickWindowPicker,
             ["taskbarAppVolume"] = TaskbarAppVolume,
             ["taskbarAppVolumeStep"] = TaskbarAppVolumeStep,
+            ["touchGestures"] = TouchGestures,
             ["notifyTimeout"] = NotifyTimeout,
             ["notifyAlways"] = NotifyAlways,
             ["notifyPlacement"] = NotifyPlacement,
             ["notifyHideBody"] = NotifyHideBody,
+            ["notifyShowIcon"] = NotifyShowIcon,
             ["notifyFullscreen"] = NotifyFullscreen,
             ["imeStatus"] = ImeStatus,
             ["imeBubble"] = ImeBubble,
@@ -99,9 +104,16 @@ internal sealed partial class BarSettings
             ["notifyDingTalk"] = NotifyDingTalk,
             ["attentionLight"] = AttentionLight,
             ["attentionBounce"] = AttentionBounce,
+            ["moonrise"] = Moonrise,
+            ["moonriseGameHide"] = MoonriseGameHide,
+            ["moonClickThrough"] = MoonClickThrough,
+            ["moonNoAutoFall"] = MoonNoAutoFall,
+            ["moonQuality"] = MoonQuality,
+            ["moonEdge"] = MoonEdge,
             ["barBadges"] = BarBadges,
             ["bar"] = Bar,
             ["widgets"] = Widgets,
+            ["widgetDisplayMode"] = WidgetDisplayMode,
             ["widgetsOnRight"] = WidgetsOnRight,
             ["widgetBackdrop"] = WidgetBackdrop,
             ["stageManager"] = StageManager,
@@ -129,6 +141,7 @@ internal sealed partial class BarSettings
             ["windowPeek"] = WindowPeek,
             ["hideBanners"] = HideBanners,
             ["remoteVisible"] = RemoteVisible,
+            ["remoteAuto"] = RemoteAuto,
             ["pauseDuringGames"] = PauseDuringGames,
             ["winKeyStart"] = WinKeyStart,
             ["winNumbers"] = WinNumbers,
@@ -291,6 +304,7 @@ internal sealed partial class BarSettings
         s.NotifyTimeout = Math.Clamp(Num("notifyTimeout", f.NotifyTimeout), 3, 30);
         s.NotifyAlways = Flag("notifyAlways", f.NotifyAlways);
         s.NotifyHideBody = Flag("notifyHideBody", f.NotifyHideBody);
+        s.NotifyShowIcon = Flag("notifyShowIcon", f.NotifyShowIcon);
         s.NotifyFullscreen = Flag("notifyFullscreen", f.NotifyFullscreen);
         s.ImeStatus = Flag("imeStatus", f.ImeStatus);
         s.ImeBubble = Flag("imeBubble", f.ImeBubble);
@@ -306,9 +320,18 @@ internal sealed partial class BarSettings
         s.NotifyDingTalk = Flag("notifyDingTalk", f.NotifyDingTalk);
         s.AttentionLight = Flag("attentionLight", f.AttentionLight);
         s.AttentionBounce = Flag("attentionBounce", f.AttentionBounce);
+        s.Moonrise = Flag("moonrise", f.Moonrise);
+        s.MoonriseGameHide = Flag("moonriseGameHide", f.MoonriseGameHide);
+        s.MoonClickThrough = Flag("moonClickThrough", f.MoonClickThrough);
+        s.MoonNoAutoFall = Flag("moonNoAutoFall", f.MoonNoAutoFall);
+        string moonQuality = Str("moonQuality", f.MoonQuality);
+        s.MoonQuality = moonQuality is "best" or "none" ? moonQuality : "balanced";
+        s.MoonEdge = Str("moonEdge", f.MoonEdge) == "bottom" ? "bottom" : "dock";
         s.BarBadges = Flag("barBadges", f.BarBadges);
         s.Bar = Flag("bar", f.Bar);
         s.Widgets = Flag("widgets", f.Widgets);
+        string widgetDisplayMode = Str("widgetDisplayMode", f.WidgetDisplayMode);
+        s.WidgetDisplayMode = widgetDisplayMode == "desktop" ? "desktop" : "all";
         s.WidgetsOnRight = Flag("widgetsOnRight", f.WidgetsOnRight);
         string widgetBackdrop = Str("widgetBackdrop", f.WidgetBackdrop);
         s.WidgetBackdrop = widgetBackdrop == "wallpaper" ? "wallpaper" : "desktop";
@@ -341,6 +364,8 @@ internal sealed partial class BarSettings
         s.WindowPeek = Flag("windowPeek", f.WindowPeek);
         s.HideBanners = Flag("hideBanners", f.HideBanners);
         s.RemoteVisible = Flag("remoteVisible", f.RemoteVisible);
+        s.RemoteAuto = o != null && !o.ContainsKey("remoteAuto") && (o.ContainsKey("rustDeskAuto") || o.ContainsKey("uuAuto"))
+            ? Flag("rustDeskAuto", false) || Flag("uuAuto", false) : Flag("remoteAuto", f.RemoteAuto);
         s.PauseDuringGames = Flag("pauseDuringGames", f.PauseDuringGames);
         s.WinKeyStart = Flag("winKeyStart", f.WinKeyStart);
         s.WinNumbers = Flag("winNumbers", f.WinNumbers);
@@ -359,6 +384,7 @@ internal sealed partial class BarSettings
         s.ClickWindowPicker = Flag("clickWindowPicker", f.ClickWindowPicker);
         s.TaskbarAppVolume = Flag("taskbarAppVolume", f.TaskbarAppVolume);
         s.TaskbarAppVolumeStep = Math.Round(Math.Clamp(Num("taskbarAppVolumeStep", f.TaskbarAppVolumeStep), 1, 20), MidpointRounding.AwayFromZero);
+        s.TouchGestures = Flag("touchGestures", f.TouchGestures);
         string placement = Str("notifyPlacement", f.NotifyPlacement);
         s.NotifyPlacement = NotifyCorners.Contains(placement) ? placement : "dock";
         string textColor = Str("textColor", f.TextColor);
@@ -376,6 +402,7 @@ internal sealed partial class BarSettings
         string statusStyle = Str("statusStyle", f.StatusStyle);
         s.StatusStyle = statusStyle == "icons" ? "icons" : "ring";
         s.MenuBar = Flag("menuBar", f.MenuBar);
+        s.MenuBarMonochrome = Flag("menuBarMonochrome", f.MenuBarMonochrome);
         string menuBarStyle = Str("menuBarStyle", f.MenuBarStyle);
         s.MenuBarStyle = menuBarStyle is "dark" or "transparent" or "system" ? menuBarStyle : "light";
         var menuBarItems = ReadStringArray(o, "menuBarItems", f.MenuBarItems);
@@ -463,6 +490,7 @@ internal sealed partial class BarSettings
     {
         bool Flag(string k, bool d) => o?[k] is JsonValue v && v.TryGetValue(out bool b) ? b : d;
         string Str(string k, string d) => o?[k] is JsonValue v && v.TryGetValue(out string? t) && t != null ? t : d;
+        s.Launchpad = Flag("launchpad", f.Launchpad);
         s.ShowLaunchpad = Flag("showLaunchpad", f.ShowLaunchpad);
         s.LaunchpadMaterial = Str("launchpadMaterial", f.LaunchpadMaterial) == "tint" ? "tint" : "bar";
         s.LaunchpadLayout = Str("launchpadLayout", f.LaunchpadLayout) == "fullscreen" ? "fullscreen" : "window";
@@ -474,6 +502,7 @@ internal sealed partial class BarSettings
         };
         s.LaunchpadHideLabels = Flag("launchpadHideLabels", f.LaunchpadHideLabels);
         s.Spotlight = Flag("spotlight", f.Spotlight);
+        s.ShowSpotlight = Flag("showSpotlight", f.ShowSpotlight);
         s.SpotlightShortcut = Str("spotlightShortcut", f.SpotlightShortcut) switch { "ctrl+space" => "ctrl+space", "off" => "off", _ => "alt+space" };
         s.ShowNowPlaying = Flag("showNowPlaying", f.ShowNowPlaying);
         s.NowPlayingShowPaused = Flag("nowPlayingShowPaused", f.NowPlayingShowPaused);

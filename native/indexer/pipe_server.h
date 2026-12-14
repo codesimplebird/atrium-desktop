@@ -19,6 +19,7 @@ struct PipeServerConfig {
     std::wstring pipeName = kIndexerPipeName;
     bool useProductionSecurity = true;
     size_t workerCount = 4;
+    DWORD idleTimeoutMs = 15000;
     std::function<QueryReplyMsg(const QueryRequestMsg&, const QueryContext&)> onQuery;
     std::function<StatusReplyMsg()> onStatus;
     std::function<void(const OpenedRequestMsg&, const QueryContext&)> onOpened;
@@ -40,7 +41,7 @@ private:
     HANDLE CreatePipeInstance(bool firstInstance, PSECURITY_DESCRIPTOR sd, DWORD* errorOut) const;
     void RunWorker(HANDLE initialPipe);
     void ServeConnectedClient(HANDLE pipe, OVERLAPPED& ov) const;
-    void HandleRequestMessage(HANDLE pipe, OVERLAPPED& ov, const std::vector<uint8_t>& raw, std::optional<QueryContext>& cachedPrivacyCtx,
+    bool HandleRequestMessage(HANDLE pipe, OVERLAPPED& ov, const std::vector<uint8_t>& raw, std::optional<QueryContext>& cachedPrivacyCtx,
                               uint32_t& clientProtocol) const;
     QueryContext ResolveClientPrivacyContext(HANDLE pipe) const;
 

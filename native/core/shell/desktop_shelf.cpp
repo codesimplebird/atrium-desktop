@@ -15,7 +15,34 @@ namespace atrium {
 
 namespace {
 
-constexpr auto kLookMs = std::chrono::milliseconds(3000); // a new look at the desktop while active
+constexpr auto kLookMs = std::chrono::milliseconds(3000); // fallback when directory change watches fail
+constexpr DWORD kDirSettleMs = 250;
+
+DWORD WaitAndPumpSta(DWORD count, const HANDLE* handles, DWORD timeoutMs)
+{
+    auto pump = [] {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+    pump();
+    const ULONGLONG deadline = timeoutMs == INFINITE ? 0 : (GetTickCount64() + timeoutMs);
+    for (;;) {
+        DWORD waitMs = INFINITE;
+        if (timeoutMs != INFINITE) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+                return WAIT_TIMEOUT;
+            waitMs = static_cast<DWORD>(deadline - now);
+        }
+        const DWORD r = MsgWaitForMultipleObjects(count, handles, FALSE, waitMs, QS_ALLINPUT);
+        if (r != WAIT_OBJECT_0 + count)
+            return r;
+        pump();
+    }
+}
 
 std::wstring Lower(std::wstring s)
 {
@@ -34,13 +61,13 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id)
     return out;
 }
 
-// The desktop's entries (both folders), by name as Explorer would show them: no hidden or system
-// files (desktop.ini), the user's before the public desktop's of the same name.
-std::vector<ShelfItem> Enumerate()
+// The desktop's entries (both folders by default), by name as Explorer would show them: no hidden or
+// system files (desktop.ini), earlier entries taking precedence for the same name.
+std::vector<ShelfItem> EnumerateDirs(const std::vector<std::wstring>& dirs)
 {
     std::vector<ShelfItem> out;
     std::map<std::wstring, bool> seen;
-    for (const std::wstring& dir : {KnownFolder(FOLDERID_Desktop), KnownFolder(FOLDERID_PublicDesktop)}) {
+    for (const std::wstring& dir : dirs) {
         if (dir.empty())
             continue;
         WIN32_FIND_DATAW fd{};
@@ -139,7 +166,14 @@ ShelfKind ShelfKindOf(const std::wstring& name, bool folder)
     return ShelfKind::Other;
 }
 
-DesktopShelf::DesktopShelf(HWND notify, UINT msg) : notify_(notify), msg_(msg), thread_([this] { Run(); }) {}
+DesktopShelf::DesktopShelf(HWND notify, UINT msg, std::vector<std::wstring> dirs)
+    : notify_(notify),
+      msg_(msg),
+      dirs_(std::move(dirs)),
+      wake_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
+      thread_([this] { Run(); })
+{
+}
 
 DesktopShelf::~DesktopShelf()
 {
@@ -147,9 +181,12 @@ DesktopShelf::~DesktopShelf()
         std::lock_guard g(mu_);
         stop_ = true;
     }
-    cv_.notify_all();
+    if (wake_)
+        SetEvent(wake_);
     if (thread_.joinable())
         thread_.join();
+    if (wake_)
+        CloseHandle(wake_);
 }
 
 void DesktopShelf::SetActive(bool on, int px)
@@ -165,7 +202,8 @@ void DesktopShelf::SetActive(bool on, int px)
             read_ = false;
         }
     }
-    cv_.notify_all();
+    if (wake_)
+        SetEvent(wake_);
 }
 
 void DesktopShelf::SetPins(std::vector<ShelfPin> pins)
@@ -177,7 +215,8 @@ void DesktopShelf::SetPins(std::vector<ShelfPin> pins)
         pins_ = std::move(pins);
         pinsChanged_ = true;
     }
-    cv_.notify_all();
+    if (wake_)
+        SetEvent(wake_);
 }
 
 std::vector<ShelfItem> DesktopShelf::Latest() const
@@ -231,34 +270,72 @@ void DesktopShelf::ReadIcons(std::vector<ShelfItem>& now, int px, std::map<std::
 
 void DesktopShelf::Run()
 {
+    if (!wake_)
+        return;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const std::vector<std::wstring> dirs =
+        dirs_.empty() ? std::vector<std::wstring>{KnownFolder(FOLDERID_Desktop), KnownFolder(FOLDERID_PublicDesktop)} : dirs_;
     std::map<std::wstring, std::shared_ptr<const IconImage>> icons; // by path, time and size: read once
+    std::vector<HANDLE> watches;
+    constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
     for (;;) {
         int px = 0;
+        bool active = false;
         std::vector<ShelfPin> pins;
         {
-            std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] { return stop_ || active_; });
+            std::lock_guard lock(mu_);
             if (stop_)
                 break;
+            active = active_;
             px = px_;
             pins = pins_;
             pinsChanged_ = false;
         }
-        std::vector<ShelfItem> now = Enumerate();
+        if (!active) {
+            std::ranges::for_each(watches, FindCloseChangeNotification);
+            watches.clear();
+            if (WaitAndPumpSta(1, &wake_, INFINITE) == WAIT_FAILED)
+                break;
+            continue;
+        }
+        if (watches.empty()) {
+            for (const std::wstring& dir : dirs)
+                watches.push_back(FindFirstChangeNotificationW(dir.c_str(), FALSE, kFilter));
+            std::erase(watches, INVALID_HANDLE_VALUE);
+        }
+        std::vector<ShelfItem> now = EnumerateDirs(dirs);
         AppendPins(now, pins);
         bool changed = false;
         {
             std::lock_guard g(mu_);
-            changed = !read_ || !SameEntries(now, items_);
+            changed = !stop_ && (!read_ || !SameEntries(now, items_));
         }
         if (changed)
             ReadIcons(now, px, icons);
-        std::unique_lock lock(mu_);
-        cv_.wait_for(lock, kLookMs, [&] { return stop_ || pinsChanged_; });
-        if (stop_)
+        {
+            std::lock_guard g(mu_);
+            if (stop_)
+                break;
+            if (!active_ || pinsChanged_)
+                continue;
+        }
+        std::vector<HANDLE> waits{wake_};
+        waits.insert(waits.end(), watches.begin(), watches.end());
+        const DWORD timeoutMs = (pins.empty() && !watches.empty() && watches.size() == dirs.size()) ? INFINITE : static_cast<DWORD>(kLookMs.count());
+        const DWORD r = WaitAndPumpSta(static_cast<DWORD>(waits.size()), waits.data(), timeoutMs);
+        if (r == WAIT_FAILED)
             break;
+        if (r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT)
+            continue;
+        WaitAndPumpSta(1, &wake_, kDirSettleMs);
+        std::erase_if(watches, [](HANDLE h) {
+            bool broken = false;
+            while (!broken && WaitForSingleObject(h, 0) == WAIT_OBJECT_0)
+                broken = !FindNextChangeNotification(h);
+            return broken && (FindCloseChangeNotification(h), true);
+        });
     }
+    std::ranges::for_each(watches, FindCloseChangeNotification);
     if (SUCCEEDED(com))
         CoUninitialize();
 }

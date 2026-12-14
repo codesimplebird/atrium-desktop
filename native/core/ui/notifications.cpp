@@ -65,6 +65,25 @@ Notifications::Notifications(HINSTANCE instance)
 {
     popup_.surface = std::make_unique<Surface>(instance, L"Atrium Notification", false);
     center_.surface = std::make_unique<Surface>(instance, L"Atrium Notifications", true);
+    quick_.surface = std::make_unique<Surface>(instance, L"Atrium Clear Notifications", false, 8.f);
+    quick_.surface->SetRadius(16);
+    quick_.surface->paint = [this](Canvas& c) { PaintQuickClear(c); };
+    quick_.surface->message = [this](UINT m, WPARAM, LPARAM l, LRESULT& result) {
+        if (!quick_.surface->Visible() || !CenterVisible())
+            return false;
+        const POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        switch (m) {
+        case WM_MOUSEMOVE: HandleMouseMove(Mode::Center, quick_, pt); return true;
+        case WM_MOUSELEAVE: HandleMouseLeave(Mode::Center, quick_); return true;
+        case WM_LBUTTONDOWN: HandleLButtonDown(quick_, pt); return true;
+        case WM_LBUTTONUP: HandleLButtonUp(Mode::Center, quick_, pt); return true;
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            result = TRUE;
+            return true;
+        default: return false;
+        }
+    };
     for (Mode mode : {Mode::Popup, Mode::Center}) {
         Surface& s = *ViewOf(mode).surface;
         s.paint = [this, mode](Canvas& c) { Paint(mode, c); };
@@ -79,10 +98,10 @@ Notifications::Notifications(HINSTANCE instance)
     };
     popup_.surface->onPresented = [this] { OnPopupPresented(); };
     // A press next to the list closes it.
-    center_.surface->onDismiss = [this] { center_.surface->Hide(), centerClosed_ = GetTickCount64(); };
+    center_.surface->onDismiss = [this] { CloseCenter(); };
 }
 
-void Notifications::SetOptions(double timeoutSeconds, bool hideBody, const std::wstring& placement, bool notifyFullscreen, bool notifyAlways)
+void Notifications::SetOptions(double timeoutSeconds, bool hideBody, const std::wstring& placement, bool notifyFullscreen, bool notifyAlways, bool showIcon)
 {
     // A corner of the main screen (topLeft, topRight, bottomLeft, bottomRight), else over the bar.
     const bool corner = placement == L"topLeft" || placement == L"topRight" || placement == L"bottomLeft" || placement == L"bottomRight";
@@ -96,15 +115,23 @@ void Notifications::SetOptions(double timeoutSeconds, bool hideBody, const std::
     }
     timeout_ = std::clamp(timeoutSeconds, 3.0, 30.0);
     ApplyAlways(notifyAlways);
+    const bool iconChanged = showIcon != showIcon_;
     hideBody_ = hideBody;
+    showIcon_ = showIcon;
     notifyFullscreen_ = notifyFullscreen;
     // With their text hidden, the cards stay out of screenshots too.
     popup_.surface->SetPrivate(hideBody);
     center_.surface->SetPrivate(hideBody);
+    quick_.surface->SetPrivate(hideBody);
     if (placementChanged && center_.surface->Visible()) {
         ResetView(center_);
         expanded_ = corner_ || notices_.size() <= 1;
         Layout(Mode::Center); // an open centre follows a changed placement immediately
+    } else if (iconChanged) {
+        if (popup_.surface->Visible())
+            Layout(Mode::Popup);
+        if (center_.surface->Visible())
+            Layout(Mode::Center);
     }
     popup_.surface->Invalidate();
     center_.surface->Invalidate();
@@ -117,7 +144,10 @@ void Notifications::SetRadius(float dip)
     center_.surface->SetRadius(dip);
 }
 
-int Notifications::Unread() const { return int(std::ranges::count_if(notices_, &Notice::unread)); }
+int Notifications::Unread() const
+{
+    return int(std::ranges::count_if(notices_, [](const Notice& n) { return n.unread && n.countUnread; }));
+}
 
 bool Notifications::MarkMessengerRead(Messenger m, DWORD pid)
 {
@@ -203,12 +233,15 @@ bool Notifications::MergeOrIgnoreDuplicate(Notice& n)
             merged.count += 1;
         notification::AddExternalId(merged, n.externalId);
         merged.body = n.body, merged.time = n.time, merged.unread = true;
+        merged.countUnread = merged.countUnread || n.countUnread;
         if (!merged.pid)
             merged.pid = n.pid;
         if (merged.trayHostKey.empty())
             merged.trayHostKey = n.trayHostKey;
         if (!sameExternal && !n.action.empty())
             merged.action = n.action;
+        if (merged.icon.Empty() && !n.icon.Empty())
+            merged.icon = std::move(n.icon);
         ShiftStack(Mode::Center, size_t(it - notices_.begin()), -1);
         notices_.erase(it);
         n = std::move(merged);
@@ -232,10 +265,17 @@ bool Notifications::Post(Notice n, bool silent)
         return true;
     if (!n.id)
         n.id = nextId_++;
+    if (n.icon.Empty() && resolveIcon)
+        n.icon = resolveIcon(n);
     leaving_.erase(n.id); // a card closing just now that the new message continues stays
     notices_.insert(notices_.begin(), n);
     ShiftStack(Mode::Center, 0, +1);
     if (notices_.size() > kMaxNotices) {
+        for (size_t i = kMaxNotices; i < notices_.size(); ++i) {
+            const std::wstring key = L"notice-icon|" + std::to_wstring(notices_[i].id);
+            popup_.surface->ForgetImage(key);
+            center_.surface->ForgetImage(key);
+        }
         notices_.resize(kMaxNotices);
         // The oldest went: so do their places in a stack held back meanwhile.
         std::erase_if(popupIds_, [&](uint64_t id) { return std::ranges::none_of(notices_, [&](const Notice& o) { return o.id == id; }); });
@@ -303,6 +343,9 @@ void Notifications::HidePopup(const wchar_t* why)
         KillTimer(popup_.surface->Hwnd(), kSweepTimer);
         for (const auto& kv : leaving_) {
             const uint64_t id = kv.first;
+            const std::wstring key = L"notice-icon|" + std::to_wstring(id);
+            popup_.surface->ForgetImage(key);
+            center_.surface->ForgetImage(key);
             std::erase_if(notices_, [id](const Notice& n) { return n.id == id; });
             swept = true;
         }
@@ -324,11 +367,38 @@ void Notifications::HidePopup(const wchar_t* why)
         Changed();
 }
 
+void Notifications::CloseCenter()
+{
+    openedFromBell_ = false;
+    quick_.surface->Hide();
+    center_.surface->Hide();
+    centerClosed_ = GetTickCount64();
+}
+
+void Notifications::ShowQuickClear(RECT rect, POINT origin)
+{
+    auto& surface = *quick_.surface;
+    if (IsRectEmpty(&rect) || !CenterVisible()) {
+        surface.Hide();
+        return;
+    }
+    const RECT old = surface.Rect();
+    if (surface.Visible() && EqualRect(&old, &rect))
+        return;
+    ResetView(quick_);
+    quick_.hover.clear();
+    quick_.pressed.clear();
+    quick_.tracking = false;
+    if (surface.Visible())
+        surface.Move(rect);
+    else
+        surface.Show(rect, false, origin);
+}
+
 void Notifications::ToggleCenter(bool expand)
 {
     if (center_.surface->Visible()) {
-        center_.surface->Hide();
-        centerClosed_ = GetTickCount64();
+        CloseCenter();
         Log(L"notify: center closed");
         return;
     }
@@ -336,6 +406,7 @@ void Notifications::ToggleCenter(bool expand)
         return; // the click on the bell that just closed it
     if (!handoffPending_)
         HidePopup(L"center opened");
+    openedFromBell_ = !expand;
     expanded_ = corner_ || expand || notices_.size() <= 1;
     center_.scroll = center_.scrollTarget = 0;
     Layout(Mode::Center);
@@ -361,6 +432,11 @@ void Notifications::Clear()
         SetTimer(center_.surface->Hwnd(), kSweepTimer, UINT(kLeaveMs + 30 * 8 + 20), nullptr);
         center_.surface->Invalidate();
     } else {
+        for (const auto& notice : notices_) {
+            const std::wstring key = L"notice-icon|" + std::to_wstring(notice.id);
+            popup_.surface->ForgetImage(key);
+            center_.surface->ForgetImage(key);
+        }
         notices_.clear();
         leaving_.clear();
     }
@@ -392,6 +468,9 @@ void Notifications::Remove(uint64_t id)
         startLeave(center_); // slides out; the others close up
         return;
     }
+    const std::wstring key = L"notice-icon|" + std::to_wstring(id);
+    popup_.surface->ForgetImage(key);
+    center_.surface->ForgetImage(key);
     std::erase_if(notices_, [&](const Notice& n) { return n.id == id; });
     Changed();
 }
@@ -408,6 +487,9 @@ void Notifications::Sweep()
                 if (auto at = std::ranges::find_if(shown, [&](const Notice* n) { return n->id == id; }); at != shown.end())
                     ShiftStack(mode, size_t(at - shown.begin()), -1);
             }
+            const std::wstring key = L"notice-icon|" + std::to_wstring(id);
+            popup_.surface->ForgetImage(key);
+            center_.surface->ForgetImage(key);
             std::erase_if(notices_, [&](const Notice& n) { return n.id == id; });
             std::erase(popupIds_, id);
             it = leaving_.erase(it);
@@ -437,13 +519,13 @@ void Notifications::Activate(uint64_t id)
     auto it = std::ranges::find_if(notices_, [&](const Notice& n) { return n.id == id; });
     if (it == notices_.end())
         return;
-    const Notice& n = *it;
-    bool ok = onActivate ? onActivate(n) : false;
-    Log(L"notify: activated %llu action '%s' %s", n.id, n.action.c_str(), ok ? L"ok" : L"failed");
+    Notice n = *it;
+    const bool ok = onActivate ? onActivate(n) : false;
+    const std::wstring action = std::move(n.action);
+    Log(L"notify: activated %llu action '%s' %s", n.id, action.c_str(), ok ? L"ok" : L"failed");
     HidePopup(L"activated");
     if (center_.surface->Visible()) {
-        center_.surface->Hide();
-        centerClosed_ = GetTickCount64();
+        CloseCenter();
     }
     Remove(id);
     Sweep();
@@ -494,8 +576,12 @@ void Notifications::Layout(Mode mode)
     }
     if (corner_)
         LayoutCorner(mode, v, shown.size());
-    else
+    else {
+        // Over the bar, the centre's own clear button already sits by the bell.
+        if (mode == Mode::Center)
+            quick_.surface->Hide();
         LayoutAnchored(mode, v, shown.size());
+    }
 }
 
 void Notifications::Click(Mode mode, const std::wstring& id)
@@ -655,8 +741,7 @@ bool Notifications::Message(Mode mode, UINT m, WPARAM w, LPARAM l, LRESULT& resu
     case WM_TIMER: return HandleTimerMessage(mode, v, w);
     case WM_ACTIVATE:
         if (mode == Mode::Center && LOWORD(w) == WA_INACTIVE && v.surface->Visible()) {
-            v.surface->Hide();
-            centerClosed_ = GetTickCount64();
+            CloseCenter();
             Log(L"notify: center closed (focus moved)");
         }
         return false;
@@ -667,8 +752,7 @@ bool Notifications::Message(Mode mode, UINT m, WPARAM w, LPARAM l, LRESULT& resu
     case WM_MOUSEWHEEL: HandleMouseWheel(mode, v, w); return true;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE && mode == Mode::Center) {
-            v.surface->Hide();
-            centerClosed_ = GetTickCount64();
+            CloseCenter();
             return true;
         }
         return false;

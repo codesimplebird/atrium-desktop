@@ -25,6 +25,8 @@
                                  Style="{StaticResource SegmentStyle}" />
                 </local:SegmentTrack>
             </StackPanel>
+            <local:ToggleTile x:Name="MenuBarMonochrome" x:FieldModifier="internal" Title="Monochrome icons" SwitchName="Monochrome icons" Flat="True"
+                              Note="Turn off to keep the original colors of app icons on the right side of the menu bar." />
         </StackPanel>
         <StackPanel x:Name="MenuBarItemTiles" x:FieldModifier="internal">
             <TextBlock Text="Show on the menu bar" Style="{StaticResource SectionStyle}" />
@@ -36,6 +38,14 @@
                               Note="Opens File Explorer." />
             <TextBlock Style="{StaticResource FootnoteStyle}" TextWrapping="Wrap" Margin="0,8,0,0"
                        Text="Weather, Bluetooth, battery and network are always on the menu bar (battery and Bluetooth where the computer has them). The tray, input method, Spotlight, status, now playing and time are turned on under “Show on the menu bar” on their own pages." />
+        </StackPanel>
+        <StackPanel x:Name="MenuBarMonitorTiles" x:FieldModifier="internal">
+            <Border Height="1" Background="{ThemeResource SeparatorBrush}" Margin="0,0,0,16" />
+            <TextBlock Text="System monitor" Style="{StaticResource SectionStyle}" />
+            <local:ToggleTile Tag="netspeed" Title="Network speed" SwitchName="Network speed" Flat="True"
+                              Note="Show live upload and download rates on the menu bar." />
+            <local:ToggleTile Tag="sysmon" Title="CPU, GPU and memory" SwitchName="CPU, GPU and memory" Flat="True"
+                              Note="Show live CPU, GPU and memory usage on the menu bar." />
         </StackPanel>
     </StackPanel>
 </UserControl>

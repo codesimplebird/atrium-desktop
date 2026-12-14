@@ -1,5 +1,6 @@
 #include "ui/widget_internal.h"
 
+#include "clock.h"
 #include "localization.h"
 #include "log.h"
 #include "shell/media_session.h"
@@ -34,6 +35,50 @@ size_t StepAhead(const std::wstring& text, size_t i)
     return std::min(i + 1, text.size());
 }
 
+std::wstring ShelfHoverKey(const std::vector<WidgetHit>& hits, const std::optional<D2D1_POINT_2F>& pt)
+{
+    if (!pt)
+        return {};
+    for (const WidgetHit& h : hits) {
+        if ((h.id == L"shelf-add" || h.id.starts_with(L"shelf:") || h.id.starts_with(L"filter:")) && pt->x >= h.rect.left && pt->x < h.rect.right &&
+            pt->y >= h.rect.top && pt->y < h.rect.bottom) {
+            const bool insideCell = pt->x >= h.rect.left + 2 && pt->x < h.rect.right - 2 && pt->y >= h.rect.top + 2 && pt->y < h.rect.bottom - 2;
+            return h.id + (insideCell ? L"|1" : L"|0");
+        }
+    }
+    return {};
+}
+
+void LaunchWeatherAsync()
+{
+    auto req = std::make_unique<LaunchRequest>();
+    req->target = L"msnweather:";
+    req->verb = L"open";
+    req->kind = LaunchTargetKind::Uri;
+    req->privilege = LaunchPrivilege::ShellDefault;
+    auto cb = [](PTP_CALLBACK_INSTANCE, PVOID ctx) {
+        std::unique_ptr<LaunchRequest> weatherReq(static_cast<LaunchRequest*>(ctx));
+        if (ShellLaunch(*weatherReq).outcome == LaunchOutcome::Failed) {
+            LaunchRequest fallback;
+            fallback.target = L"https://www.msn.cn/zh-cn/weather/forecast";
+            fallback.verb = L"open";
+            fallback.kind = LaunchTargetKind::Uri;
+            fallback.privilege = LaunchPrivilege::ShellDefault;
+            ShellLaunchAsync(std::move(fallback));
+        }
+    };
+    if (TrySubmitThreadpoolCallback(cb, req.get(), nullptr)) {
+        [[maybe_unused]] LaunchRequest* raw = req.release();
+        return;
+    }
+    LaunchRequest fallback;
+    fallback.target = L"https://www.msn.cn/zh-cn/weather/forecast";
+    fallback.verb = L"open";
+    fallback.kind = LaunchTargetKind::Uri;
+    fallback.privilege = LaunchPrivilege::ShellDefault;
+    ShellLaunchAsync(std::move(fallback));
+}
+
 } // namespace
 
 int DesktopWidgets::GripAt(const Widget& w, POINT screen) const
@@ -41,7 +86,7 @@ int DesktopWidgets::GripAt(const Widget& w, POINT screen) const
     if (!w.surface || !Resizable(w.kind))
         return 0;
     RECT r = w.surface->Rect();
-    int g = int(std::lround(kGrip * Scale()));
+    int g = int(std::lround(kGrip * w.surface->Scale()));
     if (screen.y < r.bottom - g || !PtInRect(&r, screen))
         return 0;
     return screen.x < r.left + g ? -1 : screen.x >= r.right - g ? 1 : 0;
@@ -51,7 +96,10 @@ int DesktopWidgets::GripAt(const Widget& w, POINT screen) const
 // and that fit where it stands; it glides there at once, as the sizes of the menu do.
 void DesktopWidgets::DragSize(Widget& w, POINT screen)
 {
-    float s = Scale();
+    const WidgetDisplay* display = FindActiveDisplay(w.display);
+    if (!display)
+        return;
+    const float s = WidgetDisplayScale(*display);
     const RECT& d = w.downRect; // the edges that stay: the top, and the side away from the grip
     float width = float(w.growLeft ? d.right - screen.x : screen.x - d.left) / s;
     float height = float(screen.y - d.top) / s;
@@ -72,9 +120,9 @@ void DesktopWidgets::DragSize(Widget& w, POINT screen)
     int col = -1;
     LONG best = LONG(std::lround((kWidgetCell + kWidgetGap) * s / 2));
     for (int c = std::max(0, w.downCol - 2); c <= w.downCol + 2; ++c) {
-        if (!Fits(c, w.row, size, &w))
+        if (!Fits(*display, c, w.row, size, &w))
             continue;
-        RECT r = CellRect(c, w.row, size);
+        RECT r = WidgetDisplayCellRect(*display, c, w.row, size, onRight_);
         LONG off = std::abs(w.growLeft ? r.right - d.right : r.left - d.left);
         if (off <= best) {
             best = off;
@@ -111,43 +159,35 @@ bool DesktopWidgets::UpdateCursor(const Widget& w, LPARAM lp, LRESULT& r) const
     return true;
 }
 
-bool DesktopWidgets::ShouldStayVisible(const Widget& w) const { return enabled_ && !w.overflowHidden && w.surface && w.surface->Visible(); }
+bool DesktopWidgets::ShouldStayVisible(const Widget& w) const { return enabled_ && w.displayActive && !w.overflowHidden && w.surface && w.surface->Visible(); }
+
+void DesktopWidgets::RequestRestack()
+{
+    if (!zMoving_ && !restackPosted_)
+        restackPosted_ = PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0) != FALSE;
+}
+
+bool DesktopWidgets::NeedsVisibilityRestore(const Widget& w) const
+{
+    if (!ShouldStayVisible(w))
+        return false;
+    const HWND hw = w.surface->Hwnd();
+    return !IsWindowVisible(hw) || IsIconic(hw);
+}
 
 bool DesktopWidgets::OnWindowPosChanging(Widget& w, WINDOWPOS* pos)
 {
     if (!pos)
         return false;
-    if (ShouldStripWidgetHideFlag(pos->flags, ShouldStayVisible(w))) {
+    if (ShouldStayVisible(w) && (pos->flags & SWP_HIDEWINDOW) != 0) {
         pos->flags &= ~SWP_HIDEWINDOW;
-        if (!restackPosted_) {
-            restackPosted_ = true;
-            PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0);
-        }
+        RequestRestack();
     }
     // Only Restack may move widgets in the z-order.
     if (!zMoving_) {
-        if (!(pos->flags & SWP_NOZORDER) && !restackPosted_) {
-            restackPosted_ = true;
-            PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0);
-        }
+        if (!(pos->flags & SWP_NOZORDER))
+            RequestRestack();
         pos->flags |= SWP_NOZORDER;
-    }
-    return false;
-}
-
-bool DesktopWidgets::OnWindowPosChanged(Widget& w, const WINDOWPOS* pos)
-{
-    if (!pos || !(pos->flags & SWP_HIDEWINDOW) || !ShouldStayVisible(w))
-        return false;
-    HWND hw = w.surface->Hwnd();
-    if (!IsWindowVisible(hw) || IsIconic(hw)) {
-        const bool prevZ = std::exchange(zMoving_, true);
-        SetWindowPos(hw, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
-        zMoving_ = prevZ;
-        if (!restackPosted_) {
-            restackPosted_ = true;
-            PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0);
-        }
     }
     return false;
 }
@@ -238,8 +278,12 @@ bool DesktopWidgets::OnMouseMove(Widget& w)
         POINT at;
         GetCursorPos(&at);
         const POINT c = w.surface->ScreenToContent(at);
-        w.content.pointer = D2D1::Point2F(float(c.x) / w.surface->Scale(), float(c.y) / w.surface->Scale());
-        w.surface->Invalidate();
+        const D2D1_POINT_2F next = D2D1::Point2F(float(c.x) / w.surface->Scale(), float(c.y) / w.surface->Scale());
+        const std::wstring prevHit = ShelfHoverKey(w.hits, w.content.pointer);
+        const std::wstring nextHit = ShelfHoverKey(w.hits, next);
+        w.content.pointer = next;
+        if (w.shelfDragging || nextHit != prevHit)
+            w.surface->Invalidate();
     }
     if (!w.down)
         return true;
@@ -253,22 +297,22 @@ bool DesktopWidgets::OnMouseMove(Widget& w)
         DragSize(w, p);
         return true;
     }
+    const float s = w.surface->Scale();
     int dx = p.x - w.downAt.x, dy = p.y - w.downAt.y;
     if (!w.shelfDragPath.empty()) {
-        if (!w.shelfDragging && std::abs(dx) + std::abs(dy) > int(6 * Scale()))
+        if (!w.shelfDragging && std::abs(dx) + std::abs(dy) > int(6 * s))
             w.shelfDragging = true;
         if (w.shelfDragging) {
             const POINT c = w.surface->ScreenToContent(p);
-            const D2D1_POINT_2F pt = D2D1::Point2F(float(c.x) / Scale(), float(c.y) / Scale());
-            const auto shown = world_.shelf ? ShelfVisibleItems(w.kind, w.content, *world_.shelf) : std::vector<size_t>{};
             w.content.dragPath = w.shelfDragPath;
-            w.content.dragAt = pt;
-            w.content.dragTarget = ShelfSlotAt(w.kind, w.size, w.content, shown.size(), pt);
+            w.content.dragAt = D2D1::Point2F(float(c.x) / s, float(c.y) / s);
+            UpdateShelfTarget(w, ClockMs());
+            SetTimer(host_, kShelfDragTimer, 30, nullptr);
             w.surface->Invalidate();
         }
         return true;
     }
-    if (!w.dragging && std::abs(dx) + std::abs(dy) > int(6 * Scale())) {
+    if (!w.dragging && std::abs(dx) + std::abs(dy) > int(6 * s)) {
         w.dragging = true;
         w.glideMs = 0;
         EndEdit(w);
@@ -296,31 +340,106 @@ void DesktopWidgets::FinishResize(Widget& w)
 
 void DesktopWidgets::FinishDrag(Widget& w)
 {
-    // Snaps to the nearest free place of the grid and glides there.
-    RECT cur = w.surface->Rect(), wa = WorkArea();
-    float s = Scale();
-    // Counted from the edge the grid hugs, as CellRect places it.
-    const float col = onRight_ ? (float(wa.right - cur.right) / s - kMargin) / (kWidgetCell + kWidgetGap) :
-                                 (float(cur.left - wa.left) / s - kMargin) / (kWidgetCell + kWidgetGap);
-    float row = (float(cur.top - wa.top) / s - kMargin) / (kWidgetCell + kWidgetGap);
-    int c = w.col, rr = w.row;
-    if (FreeCellNear(col, row, w.size, &w, c, rr)) {
-        w.col = c;
-        w.row = rr;
-    }
+    // Snaps to the nearest free place on the release display (or returns if none) and glides there.
+    const RECT cur = w.surface->Rect();
+    POINT releasePt{};
+    GetCursorPos(&releasePt);
+    std::vector<WidgetDisplay> active;
+    for (const WidgetDisplay& d : displays_)
+        if (IsDisplayActive(d.id))
+            active.push_back(d);
+    std::vector<WidgetPlacement> occupied;
+    occupied.reserve(widgets_.size());
+    for (const auto& other : widgets_)
+        if (other.get() != &w && other->displayActive && !other->overflowHidden)
+            occupied.push_back({other->display, other->size, other->col, other->row});
+    const WidgetDropTarget drop = ResolveWidgetDropTarget(active, w.display, w.col, w.row, w.size, cur, releasePt, onRight_, occupied);
+    const bool displayChanged = drop.display != w.display;
+    w.display = drop.display;
+    w.col = drop.col;
+    w.row = drop.row;
     w.savedCol = w.col;
     w.savedRow = w.row;
     w.overflowHidden = false;
     Place(w, true);
+    if (displayChanged && w.kind == WidgetKind::Photos)
+        LoadPhoto(w, false);
     Save();
     Restack();
     Log(L"widgets: %s moved to %d,%d", NameOf(w.kind), w.col, w.row);
 }
 
+// The gap a dragged icon would fill: the cell under the pointer, taken once the pointer rests there
+// (kShelfRestMs) as Launchpad does, so passing over icons does not shuffle them. Resting on the
+// grid's top or bottom rim turns a page (ShelfDragTick).
+void DesktopWidgets::UpdateShelfTarget(Widget& w, double now)
+{
+    if (!w.content.dragAt || !world_.shelf)
+        return;
+    const auto shown = ShelfVisibleItems(w.kind, w.content, *world_.shelf);
+    if (w.content.dragTarget < 0) { // lifted: the gap is where it was
+        w.shelfPending = -1;
+        w.shelfEdge = 0;
+        for (size_t i = 0; i < shown.size(); ++i)
+            if (ShelfPathEqual((*world_.shelf)[shown[i]].path, w.shelfDragPath))
+                w.content.dragTarget = int(i);
+    }
+    const D2D1_POINT_2F pt = *w.content.dragAt;
+    const int slot = ShelfSlotAt(w.kind, w.size, w.content, shown.size(), pt);
+    if (slot < 0 || slot == w.content.dragTarget) {
+        w.shelfPending = -1;
+    } else if (slot != w.shelfPending) {
+        w.shelfPending = slot;
+        w.shelfPendingMs = now;
+    }
+    if (const int edge = ShelfDragEdge(w.kind, w.size, w.content, pt); edge != w.shelfEdge) {
+        w.shelfEdge = edge;
+        w.shelfEdgeMs = now;
+    }
+}
+
+void DesktopWidgets::ShelfDragTick()
+{
+    const double now = ClockMs();
+    bool any = false;
+    for (auto& wd : widgets_) {
+        Widget& w = *wd;
+        if (!w.shelfDragging || !w.content.dragAt)
+            continue;
+        any = true;
+        bool changed = false;
+        if (w.shelfEdge != 0 && now - w.shelfEdgeMs >= kShelfEdgeMs) {
+            w.shelfEdgeMs = now;
+            const float row = ShelfRowHeight(w.kind, w.size, w.content.hideNames);
+            const float page = ShelfPageHeight(w.kind, w.size, w.content.hideNames);
+            const float to =
+                std::clamp(std::round((w.content.scroll + float(w.shelfEdge) * page) / row) * row, 0.f, ShelfScrollMax(w.kind, w.size, w.content, world_));
+            if (to != w.content.scroll) {
+                w.content.scroll = to;
+                UpdateShelfTarget(w, now);
+                changed = true;
+            }
+        }
+        if (w.shelfPending >= 0 && now - w.shelfPendingMs >= kShelfRestMs) {
+            w.content.dragTarget = std::exchange(w.shelfPending, -1);
+            changed = true;
+        }
+        if (changed)
+            w.surface->Invalidate();
+    }
+    if (!any)
+        KillTimer(host_, kShelfDragTimer);
+}
+
 void DesktopWidgets::FinishShelfDrag(Widget& w)
 {
     const std::wstring dragPath = std::move(w.shelfDragPath);
-    const int targetIdx = w.content.dragTarget;
+    // Let go over a cell: there, even before the neighbours made room.
+    const int targetIdx = w.shelfPending >= 0 ? w.shelfPending : w.content.dragTarget;
+    w.content.dropPath = dragPath;
+    w.content.dropFrom = w.content.dragAt;
+    w.shelfPending = -1;
+    w.shelfEdge = 0;
     w.shelfDragPath.clear();
     w.content.dragPath.clear();
     w.content.dragAt.reset();
@@ -364,7 +483,11 @@ bool DesktopWidgets::OnLButtonUpOrCapture(Widget& w, UINT m, LPARAM lp)
         if (m == WM_LBUTTONUP)
             FinishShelfDrag(w);
         else {
+            w.content.dropPath = w.shelfDragPath; // cancelled: it glides back
+            w.content.dropFrom = w.content.dragAt;
             w.shelfDragPath.clear();
+            w.shelfPending = -1;
+            w.shelfEdge = 0;
             w.content.dragPath.clear();
             w.content.dragAt.reset();
             w.content.dragTarget = -1;
@@ -391,17 +514,23 @@ bool DesktopWidgets::Message(Widget& w, UINT m, WPARAM wp, LPARAM lp, LRESULT& r
     switch (m) {
     case WM_MOUSEACTIVATE: r = MouseActivate(w, lp); return true;
     case WM_SYSCOMMAND:
-        if (ShouldBlockWidgetSysCommand(wp, ShouldStayVisible(w))) {
-            if (!restackPosted_) {
-                restackPosted_ = true;
-                PostMessageW(host_, WM_WIDGET_RESTACK, 0, 0);
-            }
+        if (ShouldStayVisible(w) && (wp & 0xFFF0) == SC_MINIMIZE) {
+            RequestRestack();
             r = 0;
             return true;
         }
         return false;
     case WM_WINDOWPOSCHANGING: return OnWindowPosChanging(w, reinterpret_cast<WINDOWPOS*>(lp));
-    case WM_WINDOWPOSCHANGED: return OnWindowPosChanged(w, reinterpret_cast<const WINDOWPOS*>(lp));
+    // Win+D may minimize or hide without SWP_HIDEWINDOW. Restore after the shell finishes changing the window.
+    case WM_SHOWWINDOW:
+    case WM_SIZE:
+        if ((m == WM_SHOWWINDOW ? !wp : wp == SIZE_MINIMIZED) && ShouldStayVisible(w))
+            RequestRestack();
+        return false;
+    case WM_WINDOWPOSCHANGED:
+        if (!zMoving_ && NeedsVisibilityRestore(w))
+            RequestRestack();
+        return false;
     case WM_MOUSEWHEEL: return OnMouseWheel(w, wp);
     case WM_SETCURSOR: return UpdateCursor(w, lp, r);
     case WM_MOUSELEAVE: return OnMouseLeave(w);
@@ -517,17 +646,10 @@ void DesktopWidgets::Activate(Widget& w)
             kind = LaunchTargetKind::Folder;
         }
         break;
-    case WidgetKind::Weather: {
-        // Windows' weather app, else its web page.
-        LaunchRequest weatherReq;
-        weatherReq.target = L"msnweather:";
-        weatherReq.verb = L"open";
-        weatherReq.kind = LaunchTargetKind::Uri;
-        weatherReq.privilege = LaunchPrivilege::ShellDefault;
-        if (ShellLaunch(weatherReq).outcome == LaunchOutcome::Failed)
-            open = L"https://www.msn.cn/zh-cn/weather/forecast";
+    case WidgetKind::Weather:
+        // Windows' weather app, else its web page (off the UI thread).
+        LaunchWeatherAsync();
         break;
-    }
     default: break;
     }
     if (!open.empty()) {
@@ -1053,8 +1175,11 @@ void DesktopWidgets::Menu(Widget& w)
     POINT p;
     GetCursorPos(&p);
     Widget* target = &w;
-    menu->Open(std::move(entries), p, MenuPlace::Below, [this, target, p, caret, anchor, unpin](int cmd) {
+    std::wstring display = w.display;
+    menu->Open(std::move(entries), p, MenuPlace::Below, [this, target, display, p, caret, anchor, unpin](int cmd) {
         if (cmd == kAdd) {
+            addTargetDisplay_ = display;
+            addTargetWindow_ = nullptr;
             if (onAddWidgets)
                 onAddWidgets();
             return;

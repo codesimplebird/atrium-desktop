@@ -380,6 +380,7 @@ bool SaveVolumeCache(const VolumeStore& store, std::wstring_view filePath, DWORD
                 *errorOut = GetLastError();
             return false;
         }
+
         wroteOk = WriteAll(file.handle, &hdr, sizeof(hdr), errorOut) &&
                   WriteAll(file.handle, store.RootPath().data(), store.RootPath().size() * sizeof(wchar_t), errorOut) &&
                   (records.empty() || WriteAll(file.handle, records.data(), records.size() * sizeof(FileRecord), errorOut)) &&
@@ -396,11 +397,11 @@ bool SaveVolumeCache(const VolumeStore& store, std::wstring_view filePath, DWORD
                 *errorOut = GetLastError();
         }
     }
-
     if (!wroteOk) {
         DeleteFileW(tmpPath.c_str());
         return false;
     }
+
     if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         if (errorOut)
             *errorOut = GetLastError();

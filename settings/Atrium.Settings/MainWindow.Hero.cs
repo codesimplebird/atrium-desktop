@@ -66,6 +66,8 @@ public sealed partial class MainWindow
     private bool _darkInk; // the bar's ink over the preview, with the core's hysteresis
     private string? _engaged;
     private bool _heroSized;
+    private XamlRoot? _heroXamlRoot;
+    private TypedEventHandler<XamlRoot, XamlRootChangedEventArgs>? _heroXamlRootChanged;
 
     // Render-thread caches.
     private Backdrop? _mainBg, _loupeBg;
@@ -122,9 +124,20 @@ public sealed partial class MainWindow
         if (!_heroSized && HeroFrame.XamlRoot != null)
         {
             _heroSized = true;
-            HeroFrame.XamlRoot.Changed += (_, _) => UpdateHero();
+            _heroXamlRoot = HeroFrame.XamlRoot;
+            _heroXamlRootChanged = (_, _) => UpdateHero();
+            _heroXamlRoot.Changed += _heroXamlRootChanged;
         }
         UpdateHero();
+    }
+
+    private void UnsubscribeHero()
+    {
+        if (_heroXamlRoot != null && _heroXamlRootChanged != null)
+            _heroXamlRoot.Changed -= _heroXamlRootChanged;
+        _heroXamlRoot = null;
+        _heroXamlRootChanged = null;
+        _heroSized = false;
     }
 
     // A card was focused or let go: remember which one so the hero can point at it.
@@ -161,7 +174,7 @@ public sealed partial class MainWindow
         double statusExtra = s.StatusStyle == "icons" ? (1 + (BarFace.HasBattery() ? 1 : 0)) * (p + gap) : 0;
         double rightW = (rightCount - (s.ShowClock ? 1 : 0) - (s.ShowDesktop ? 1 : 0)) * p +
             (s.ShowStatus ? statusExtra : 0) + clockW + deskW + Math.Max(0, rightCount - 1) * gap;
-        int leftCount = (s.ShowStart ? 1 : 0) + (s.ShowLaunchpad ? 1 : 0) + (s.Spotlight ? 1 : 0);
+        int leftCount = (s.ShowStart ? 1 : 0) + (s.LaunchpadOnTaskbar ? 1 : 0) + (s.SpotlightOnTaskbar ? 1 : 0);
         double leftW = leftCount > 0 ? leftCount * p + (leftCount + 1) * gap : 0;
         double Content(int n) => Math.Max(2 * h,
             2 * pad + leftW + n * p + Math.Max(0, n - 1) * gap + (rightCount > 0 ? 2 * sepGap + rightW : 0));
@@ -202,7 +215,7 @@ public sealed partial class MainWindow
             leftCursor += p + gap;
             return x;
         }
-        double startLeft = NextLeft(s.ShowStart), launchLeft = NextLeft(s.ShowLaunchpad), spotlightLeft = NextLeft(s.Spotlight);
+        double startLeft = NextLeft(s.ShowStart), launchLeft = NextLeft(s.LaunchpadOnTaskbar), spotlightLeft = NextLeft(s.SpotlightOnTaskbar);
 
         // As if the pointer rested on the bar, just above the second app: the icons take the wave
         // with 栏上方提前放大图标 (magnifyNear); the glass rises on its own switch below.
@@ -567,7 +580,7 @@ public sealed partial class MainWindow
         GlassRenderer.Draw(bg, pixels, bx - inset, by - inset, bw + 2 * inset, bh + 2 * inset, spec);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (gen != Photo.Generation || _updatesClosed) return;
+            if (gen != Photo.Generation || _session.Closed) return;
             var bmp = new WriteableBitmap(w, h);
             using (var stream = bmp.PixelBuffer.AsStream()) stream.Write(pixels, 0, pixels.Length);
             bmp.Invalidate();

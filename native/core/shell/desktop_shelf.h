@@ -8,7 +8,6 @@
 
 #include <windows.h>
 
-#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -41,7 +40,7 @@ ShelfKind ShelfKindOf(const std::wstring& name, bool folder);
 
 class DesktopShelf {
 public:
-    DesktopShelf(HWND notify, UINT msg);
+    DesktopShelf(HWND notify, UINT msg, std::vector<std::wstring> dirs = {});
     ~DesktopShelf();
     DesktopShelf(const DesktopShelf&) = delete;
     DesktopShelf& operator=(const DesktopShelf&) = delete;
@@ -59,8 +58,9 @@ private:
 
     HWND notify_;
     UINT msg_;
+    std::vector<std::wstring> dirs_;
+    HANDLE wake_ = nullptr;
     mutable std::mutex mu_;
-    std::condition_variable cv_;
     std::vector<ShelfItem> items_;
     std::vector<ShelfPin> pins_;
     bool read_ = false, active_ = false, stop_ = false, pinsChanged_ = false;

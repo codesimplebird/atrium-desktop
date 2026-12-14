@@ -38,26 +38,15 @@ struct RenderMinuteStats {
     ULONGLONG startMs = GetTickCount64();
 };
 
-void SampleBarInks(const BarScene& s, const Settings& st, RECT w, const Readback& rb, bool& darkClock, bool& darkApps)
+void SampleAppInk(const BarScene& s, const Settings& st, RECT w, const Readback& rb, bool& darkApps)
 {
     const EdgeFrame ef{s.edge, D2D1::RectF(0, 0, float(w.right - w.left), float(w.bottom - w.top))};
-    auto decide = [&](bool& dark, D2D1_RECT_F r) {
-        if (r.right <= r.left)
-            return;
-        r = ef.ToArea(r);
-        const float p = float(GlassRenderer::kPad);
-        const float lum = GlassLuma(st, rb.RegionLuma(r.left + p, r.top + p, r.right + p, r.bottom + p), MaterialSurface::Taskbar);
-        dark = lum > kDarkInkAbove ? true : lum < kLightInkBelow ? false : dark;
-    };
-    D2D1_RECT_F r = s.clock;
-    for (const auto& it : s.extras)
-        if (s.clock.right <= s.clock.left && it.key != kStartKey && it.key != kMoreKey)
-            r = r.right <= r.left ? it.plate : D2D1::RectF(std::min(r.left, it.plate.left), s.bar.top, std::max(r.right, it.plate.right), s.bar.bottom);
-    if (r.right <= r.left)
-        r = D2D1::RectF(std::max(s.bar.left, s.bar.right - (s.bar.bottom - s.bar.top)), s.bar.top, s.bar.right, s.bar.bottom);
-    decide(darkClock, r);
-    decide(darkApps, s.items.empty() ? D2D1::RectF(s.bar.left, s.bar.top, s.separatorX > s.bar.left ? s.separatorX : s.bar.right, s.bar.bottom) :
-                                       D2D1::RectF(s.items.front().icon.left, s.bar.top, s.items.back().icon.right, s.bar.bottom));
+    if (s.items.empty())
+        return;
+    const auto r = ef.ToArea(D2D1::RectF(s.items.front().icon.left, s.bar.top, s.items.back().icon.right, s.bar.bottom));
+    const float p = float(GlassRenderer::kPad);
+    const float lum = GlassLuma(st, rb.RegionLuma(r.left + p, r.top + p, r.right + p, r.bottom + p), MaterialSurface::Taskbar);
+    darkApps = lum > kDarkInkAbove ? true : lum < kLightInkBelow ? false : darkApps;
 }
 
 // Whether the screen on the inner side of `bar` (screen px), as GDI reads it, has any light in it: the
@@ -476,26 +465,78 @@ struct BarRender {
         return source;
     }
 
+    void UpdateClockCache()
+    {
+        if (!snap.settings.showClock) {
+            clockCache = {};
+            return;
+        }
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        const int sec = snap.settings.showClockSeconds ? int(st.wSecond) : -1;
+        if (clockCache.showClock && clockCache.showSeconds == snap.settings.showClockSeconds && clockCache.year == st.wYear && clockCache.month == st.wMonth &&
+            clockCache.day == st.wDay && clockCache.hour == st.wHour && clockCache.minute == st.wMinute && clockCache.second == sec)
+            return;
+        clockCache.showClock = true;
+        clockCache.showSeconds = snap.settings.showClockSeconds;
+        clockCache.year = st.wYear;
+        clockCache.month = st.wMonth;
+        clockCache.day = st.wDay;
+        clockCache.hour = st.wHour;
+        clockCache.minute = st.wMinute;
+        clockCache.second = sec;
+        Bar::ClockStrings(clockCache.time, clockCache.date, snap.settings.showClockSeconds);
+        clockCache.textKey = clockCache.time + L"|" + clockCache.date;
+    }
+
+    bool DeferFrameIfUnready(GlassRenderer& renderer, const BarAnimation& anim, double nowMs, bool& keepSession)
+    {
+        if (!renderer.Ready()) {
+            if (IsPresentReadyStalled(false, nowMs, readyStalledSinceMs, 1000.0)) {
+                Log(L"render: swap chain latency waitable stalled; rebuilding");
+                keepSession = false;
+                return true;
+            }
+            barOwed = true; // the last frame is not on screen yet: drawn when it is
+            owedBody |= anim.body;
+            owedMusic |= anim.music;
+            keepSession = true;
+            return true;
+        }
+        if (!renderer.HasBackdrop() && ClockMs() - sessionStartMs < 1500) {
+            barOwed = true; // no backdrop yet: drawn when it is
+            owedBody |= anim.body;
+            owedMusic |= anim.music;
+            keepSession = true;
+            return true;
+        }
+        return false;
+    }
+
     bool DrawBarFrame(GlassRenderer& renderer, BarPainter& painter, const PanelGlassHost& panelHost, GenieRenderer& genieRenderer, double frameNowMs,
                       bool forceGlass, bool hadBackdrop, LARGE_INTEGER t0)
     {
+        bool sampleStatus = snap.generation != drawnGeneration;
         bool changed = !renderer.HasPresented();
         if (auto rb = renderer.Poll()) {
             changed |= rb->changed;
+            sampleStatus = true;
             if (!rb->luma.empty())
                 backdropBrightest = *std::max_element(rb->luma.begin(), rb->luma.end());
-            SampleBarInks(snap.scene, snap.settings, snap.window, *rb, darkClock, darkApps);
+            SampleAppInk(snap.scene, snap.settings, snap.window, *rb, darkApps);
             dotBackdrop = std::move(*rb);
         }
+        if (sampleStatus)
+            darkClock = painter.StatusInk(snap.scene, dotBackdrop, snap.settings, darkClock);
         auto ink = [&](bool autoDark) { return snap.settings.textColor == L"dark" || (snap.settings.textColor == L"auto" && autoDark); };
         const bool dark = ink(darkClock), darkIcons = ink(darkApps);
 
-        std::wstring time, date;
-        if (snap.settings.showClock)
-            Bar::ClockStrings(time, date, snap.settings.showClockSeconds);
-        const std::wstring textKey = time + L"|" + date;
+        UpdateClockCache();
+        const std::wstring& time = clockCache.time;
+        const std::wstring& date = clockCache.date;
+        const std::wstring& textKey = clockCache.textKey;
         const double nowMs = frameNowMs;
-        BarAnimation anim = painter.Animate(snap.scene, nowMs);
+        BarAnimation anim = painter.Animate(snap.scene, nowMs, snap.generation);
         clockInk.Target(dark ? 1.f : 0.f, nowMs);
         appsInk.Target(darkIcons ? 1.f : 0.f, nowMs);
         anim.body |= painter.UpdateDotInk(snap.scene, dotBackdrop, snap.settings, nowMs);
@@ -508,7 +549,7 @@ struct BarRender {
         const bool backdropDirty = forceGlass || changed || pendingBackdropDirty;
         const bool needPresent = backdropDirty || snap.generation != drawnGeneration || textKey != drawnText || dark != drawnDark ||
                                  darkIcons != drawnDarkIcons || anim.Any() || wasGlass || wasBody || wasMusic || barOwed || owedBody || owedMusic ||
-                                 genieBarDirty || now - lastPresent > kStaleMs;
+                                 genieBarDirty || (hadBackdrop && (now - lastPresent > kStaleMs));
         if (!needPresent) {
             readyStalledSinceMs = 0;
             ++stats.skipped; // echo of our own present, or nothing new under the glass
@@ -527,23 +568,8 @@ struct BarRender {
             return true;
         }
         pendingBackdropDirty = backdropDirty;
-        const bool ready = renderer.Ready();
-        if (!ready) {
-            if (IsPresentReadyStalled(false, nowMs, readyStalledSinceMs, 1000.0)) {
-                Log(L"render: swap chain latency waitable stalled; rebuilding");
-                return false;
-            }
-            barOwed = true; // the last frame is not on screen yet: drawn when it is
-            owedBody |= anim.body;
-            owedMusic |= anim.music;
-            return true;
-        }
-        if (!renderer.HasBackdrop() && ClockMs() - sessionStartMs < 1500) {
-            barOwed = true; // no backdrop yet: drawn when it is
-            owedBody |= anim.body;
-            owedMusic |= anim.music;
-            return true;
-        }
+        if (bool keepSession = true; DeferFrameIfUnready(renderer, anim, nowMs, keepSession))
+            return keepSession;
         barOwed = false;
         const GlassParams params = BarFrameParams(snap.settings, snap.scale, painter.Frame(), snap.scene.edge, snap.window);
         const bool forceBody = owedBody && !anim.body;
@@ -642,8 +668,7 @@ struct BarRender {
                 missedFrame = true;
             }
             if (!capture->CanReplay()) {
-                if (!capture->KeepsOwnWindowsOut())
-                    panelHost.ReleaseBackupFrame();
+                panelHost.ReleaseBackupFrame();
                 capture.reset();
                 blackOut = false;
                 frozen = nullptr;
@@ -858,9 +883,18 @@ struct BarRender {
 
     unsigned drawnGeneration = 0;
     float backdropBrightest = 1; // the brightest cell of the last backdrop read back
+    struct ClockCache {
+        WORD year = 0, month = 0, day = 0, hour = 0, minute = 0;
+        int second = -2;
+        bool showClock = false;
+        bool showSeconds = false;
+        std::wstring time;
+        std::wstring date;
+        std::wstring textKey;
+    } clockCache;
     std::wstring drawnText;
     bool darkClock = false, darkApps = false, drawnDark = false, drawnDarkIcons = false, animating = false;
-    InkFade clockInk, appsInk; // the inks fade to a new colour, not switch
+    InkFade clockInk{.durationMs = kStatusInkFadeMs}, appsInk; // the inks fade to a new colour, not switch
     Readback dotBackdrop;      // newest completed luminance grid, reused while the desktop is still
     ULONGLONG lastPresent = 0;
     double lastPresentMs = 0;

@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace atrium {
@@ -135,6 +137,9 @@ void TrayPanel::Close()
         KeyboardHook::Instance().RemoveMouseDownWatcher(mouseWatcherToken_);
         mouseWatcherToken_ = 0;
     }
+    for (const auto& kv : bitmaps_)
+        surface_.ForgetImage(kv.first);
+    bitmaps_.clear();
     yieldedTopmost_ = false, hoverSettle_ = false;
     EndPopupSession();
     model_.Hover(nullptr);
@@ -165,6 +170,20 @@ void TrayPanel::Refresh()
     icons_.clear();
     for (size_t i : tray::StableOrder(oldKeys, freshKeys))
         icons_.push_back(std::move(fresh[i]));
+    if (!bitmaps_.empty()) {
+        std::unordered_set<uint64_t> activeVersions;
+        for (const auto& icon : icons_)
+            if (icon.image)
+                activeVersions.insert(icon.imageVersion);
+        for (auto it = bitmaps_.begin(); it != bitmaps_.end();) {
+            if (!activeVersions.contains(it->second)) {
+                surface_.ForgetImage(it->first);
+                it = bitmaps_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     // The panel was sized from the list the model had when it opened; the count here is the live one. It is
     // settled on the first refresh of the session only: a count that changes while the panel is up must not
     // widen or narrow it under the user. Nothing under the pointer may move either.
@@ -339,7 +358,7 @@ float TrayPanel::Hover(Canvas& c, const std::wstring& id, bool on)
     return v;
 }
 
-void TrayPanel::PaintIconCell(Canvas& c, size_t i, float plateR, int iconPx)
+void TrayPanel::PaintIconCell(Canvas& c, size_t i, float plateR, int iconPx, std::unordered_map<std::wstring, uint64_t>& frame)
 {
     const Theme& t = c.theme;
     const TrayIcon& icon = icons_[i];
@@ -366,10 +385,16 @@ void TrayPanel::PaintIconCell(Canvas& c, size_t i, float plateR, int iconPx)
     if (icon.image) {
         const float dark = icon.inked ? c.DarkAt(ir) : 0.f, inked = !icon.inked ? 0.f : icon.inkedOnLight ? dark : 1 - dark;
         wchar_t key[64];
-        if (inked < 0.999f)
-            swprintf_s(key, L"tray|%llu|normal|%d", icon.imageVersion, iconPx), c.Image(key, *icon.image, ir, 1 - inked);
-        if (inked > 0.001f)
-            swprintf_s(key, L"tray|%llu|inked|%d", icon.imageVersion, iconPx), c.Image(key, *icon.inked, ir, inked);
+        if (inked < 0.999f) {
+            swprintf_s(key, L"tray|%llu|normal|%d", icon.imageVersion, iconPx);
+            c.Image(key, *icon.image, ir, 1 - inked);
+            frame[key] = icon.imageVersion;
+        }
+        if (inked > 0.001f) {
+            swprintf_s(key, L"tray|%llu|inked|%d", icon.imageVersion, iconPx);
+            c.Image(key, *icon.inked, ir, inked);
+            frame[key] = icon.imageVersion;
+        }
     } else {
         const std::wstring title = TrayModel::Title(icon.tip);
         c.Fill(ir, kIcon / 2, Alpha(t.hover, 1.4f));
@@ -417,8 +442,13 @@ void TrayPanel::Paint(Canvas& c)
     }
     const float plateR = std::clamp(radius_ - m - 2, 6.f, 12.f);
     const int iconPx = int(std::lround(kIcon * c.scale));
+    std::unordered_map<std::wstring, uint64_t> frame;
     for (size_t i = 0; i < icons_.size(); ++i)
-        PaintIconCell(c, i, plateR, iconPx);
+        PaintIconCell(c, i, plateR, iconPx, frame);
+    for (const auto& kv : bitmaps_)
+        if (!frame.contains(kv.first))
+            surface_.ForgetImage(kv.first);
+    bitmaps_ = std::move(frame);
     PaintFooter(c, w, footTop, divider);
 }
 

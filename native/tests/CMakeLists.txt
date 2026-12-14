@@ -23,9 +23,11 @@ add_executable(atrium_unit_tests
     app_catalog_rules.cpp
     bar_edge.cpp
     bar_shutdown.cpp
+    buoy_model.cpp
     capture_policy.cpp
     desktop_backdrop_target.cpp
     desktop_icons.cpp
+    desktop_shelf.cpp
     folder_stack_layout.cpp
     folder_stacks.cpp
     game_pause.cpp
@@ -40,11 +42,13 @@ add_executable(atrium_unit_tests
     launchpad_model.cpp
     list_scroll.cpp
     media_model.cpp
+    menu_bar_interaction.cpp
     messengers.cpp
     monitor_brightness.cpp
     music_bars.cpp
     near_hover.cpp
     network_monitor.cpp
+    open_settings_queue.cpp
     panel_capture_crop.cpp
     parsers.cpp
     persistence_recovery.cpp
@@ -68,6 +72,7 @@ add_executable(atrium_unit_tests
     tray_host_exit.cpp
     tray_interaction.cpp
     tray_match.cpp
+    touch_gestures.cpp
     widget_layout.cpp
     quick_answer.cpp
     tray_protocol.cpp
@@ -77,6 +82,7 @@ add_executable(atrium_unit_tests
     win32_path.cpp
     window_snapshot.cpp)
 target_link_libraries(atrium_unit_tests PRIVATE atrium_core_lib GTest::gtest_main)
+add_dependencies(atrium_unit_tests atrium_indexer)
 gtest_discover_tests(atrium_unit_tests
     DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS "unit" TIMEOUT 30)
@@ -163,16 +169,17 @@ gtest_discover_tests(icon_cache_tests
     DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS "unit" TIMEOUT 20)
 
-add_executable(render_cache_tests gtest_mta_env.cpp render_cache.cpp)
-target_link_libraries(render_cache_tests PRIVATE atrium_core_lib GTest::gtest_main)
-gtest_discover_tests(render_cache_tests
-    DISCOVERY_MODE PRE_TEST
-    PROPERTIES LABELS "unit" TIMEOUT 30)
-
 add_executable(panel_fixes_tests gtest_mta_env.cpp panel_fixes.cpp)
 target_link_libraries(panel_fixes_tests PRIVATE atrium_core_lib GTest::gtest_main)
 gtest_discover_tests(panel_fixes_tests
     DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "integration" TIMEOUT 30 RESOURCE_LOCK desktop_shell)
+
+add_executable(desktop_widgets_lifecycle_tests desktop_widgets_lifecycle.cpp)
+target_link_libraries(desktop_widgets_lifecycle_tests PRIVATE atrium_core_lib GTest::gtest_main)
+gtest_discover_tests(desktop_widgets_lifecycle_tests
+    DISCOVERY_MODE PRE_TEST
+    EXTRA_ARGS --development --data-dir "${CMAKE_CURRENT_BINARY_DIR}/test_data/desktop_widgets_lifecycle"
     PROPERTIES LABELS "integration" TIMEOUT 30 RESOURCE_LOCK desktop_shell)
 
 add_executable(core_exit_tests gtest_mta_env.cpp core_exit.cpp)
@@ -264,6 +271,7 @@ add_executable(atrium_index_tests
     index_cache_walker_tests.cpp
     index_protocol_pipe_tests.cpp)
 target_link_libraries(atrium_index_tests PRIVATE atrium_index GTest::gtest_main)
+add_dependencies(atrium_index_tests atrium_indexer)
 gtest_discover_tests(atrium_index_tests
     DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS "unit" TIMEOUT 120)

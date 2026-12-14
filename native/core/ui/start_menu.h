@@ -92,7 +92,7 @@ public:
 
 private:
     static constexpr UINT_PTR kStatusTimer = 1, kDragTimer = 2, kCaretTimer = 3;
-    static constexpr UINT WM_START_MOUSE_DOWN = WM_APP + 0x60;
+    static constexpr UINT WM_START_MOUSE_DOWN = WM_APP + 0x60, WM_START_ACCOUNT = WM_APP + 0x61;
     static constexpr float kPowerRowH = 44, kPowerPad = 12;
     static constexpr motion::Spring kFolderClose{0.30f, 1.f};
     struct Hit {
@@ -283,6 +283,8 @@ private:
     void Restage(); // the content changed: tiles slide in again
     void ApplyPendingSyncIfReady();
     void LoadAccount();
+    void TakeAccountResult(LPARAM l);
+    void QueueLocation(const CatalogApp& app);
     float Hover(Canvas& c, const std::wstring& id, bool on); // eased 0..1, per element
 
     Surface surface_;
@@ -365,6 +367,7 @@ private:
     std::wstring userName_;
     IconImage avatar_;
     bool private_ = false; // ATRIUM_PRIVACY: no account or network names
+    bool accountLoading_ = false, accountLoaded_ = false;
 };
 
 } // namespace atrium

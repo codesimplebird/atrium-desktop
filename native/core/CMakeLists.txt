@@ -36,6 +36,7 @@ add_library(atrium_core_lib STATIC
     bar.cpp
     bar_audio.cpp
     bar_input.cpp
+    bar_touch.cpp
     bar_layout.cpp
     bar_render.cpp
     bar_stacking.cpp
@@ -141,8 +142,12 @@ add_library(atrium_core_lib STATIC
     ui/genie_minimize.cpp
     ui/glass_menu.cpp
     ui/menu_bar.cpp
+    ui/menu_bar_paint.cpp
     ui/ime_bubble.cpp
     ui/ime_bubble_model.cpp
+    ui/buoy_model.cpp
+    moonrise.cpp
+    ui/moonrise_model.cpp
     ui/launchpad.cpp
     ui/launchpad_categories_ui.cpp
     ui/launchpad_input.cpp
@@ -154,12 +159,14 @@ add_library(atrium_core_lib STATIC
     ui/stage_layout.cpp
     ui/stage_paint.cpp
     ui/stage_fade.cpp
+    ui/stage_min_intercept.cpp
     ui/stage_windows.cpp
     ui/window_snapshot.cpp
     shell/weather.cpp
     shell/bluetooth_audio.cpp
     shell/bluetooth_batteries.cpp
     shell/network_monitor.cpp
+    shell/system_monitor.cpp
     shell/logon_task.cpp
     shell/keyboard_layouts.cpp
     ui/window_peek.cpp
@@ -196,9 +203,9 @@ target_link_libraries(atrium_core_lib PUBLIC
     atrium_index
     windowsapp d3d11 dxgi dxguid dcomp d2d1 dwrite shcore user32 gdi32 shell32 ole32
     dwmapi version propsys shlwapi xmllite oleaut32 uuid imm32 powrprof wlanapi windowscodecs winhttp setupapi taskschd
-    iphlpapi advapi32 comctl32 icu wbemuuid secur32 winsqlite3 bcrypt dxva2)
+    iphlpapi pdh advapi32 comctl32 icu wbemuuid secur32 winsqlite3 bcrypt dxva2 wtsapi32)
 
-add_executable(atrium_core WIN32 main.cpp app_launch.cpp app_runtime.cpp app_bars.cpp app_handlers.cpp core.rc core.manifest)
+add_executable(atrium_core WIN32 main.cpp app_launch.cpp app_runtime.cpp app_bars.cpp app_menubar.cpp app_handlers.cpp core.rc core.manifest)
 # build/win-x64/<Config>/Atrium.exe
 set_target_properties(atrium_core PROPERTIES OUTPUT_NAME "Atrium" RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 # The interface face (D40) next to the exe, as in the package.

@@ -17,9 +17,11 @@
 namespace atrium {
 
 // The menu bar's entries (menuBarItems): Atrium at its left, then those on its right, from the left, in
-// the bar's order where the bar has them (the tray, the input method, the status, now playing, the clock).
-inline constexpr const wchar_t* kMenuBarItems[] = {L"atrium",  L"settings", L"files",     L"tray",    L"ime",        L"weather", L"bluetooth",
-                                                   L"battery", L"network",  L"spotlight", L"control", L"nowplaying", L"clock"};
+// the bar's order where the bar has them (optional monitors, the tray, the input method, the status, now playing, the clock).
+inline constexpr const wchar_t* kMenuBarItems[] = {L"atrium",    L"settings", L"files",   L"sysmon",    L"netspeed", L"tray",       L"ime",  L"weather",
+                                                   L"bluetooth", L"battery",  L"network", L"spotlight", L"control",  L"nowplaying", L"clock"};
+inline constexpr const wchar_t* kMenuBarDefaultItems[] = {L"atrium",  L"settings", L"files",     L"tray",    L"ime",        L"weather", L"bluetooth",
+                                                          L"battery", L"network",  L"spotlight", L"control", L"nowplaying", L"clock"};
 // Always on it: the system's own state (no switch for them).
 inline constexpr const wchar_t* kMenuBarFixedItems[] = {L"weather", L"bluetooth", L"battery", L"network"};
 
@@ -95,13 +97,17 @@ struct Settings {
     bool showNotifications = true;
     bool showDesktop = false;        // the Show Desktop slot at the bar's right end
     bool showRunning = true;
+    bool launchpad = true;
     bool showLaunchpad = true;       // the Launchpad entry next to the start logo
+    bool LaunchpadOnTaskbar() const { return launchpad && showLaunchpad; }
     std::wstring launchpadMaterial = L"bar"; // bar: the bar's glass | tint: the glass under a black veil
     std::wstring launchpadShortcut = L"alt+backquote"; // alt+backquote (Alt+`) | alt+l | off: what opens it from the keyboard
     std::wstring launchpadLayout = L"window"; // window: a window in the middle | fullscreen: the whole screen, as macOS
     bool launchpadHideLabels = false; // hide app/folder names under Launchpad tiles
     // Spotlight (ui/spotlight.h): a field that finds apps, Windows' settings, files and folders.
     bool spotlight = true;
+    bool showSpotlight = true;
+    bool SpotlightOnTaskbar() const { return spotlight && showSpotlight; }
     std::wstring spotlightShortcut = L"alt+space"; // alt+space | ctrl+space | off
     bool showNowPlaying = true;      // the now-playing entry (visible while a player has a media session)
     bool nowPlayingShowPaused = true;
@@ -129,8 +135,9 @@ struct Settings {
     std::wstring statusStyle = L"ring"; // the status entry: ring (a ring round the Wi-Fi fan) | icons (network, volume, battery)
     // The menu bar at the top of the main display (ui/menu_bar.h), as macOS's: light | dark (acrylic) | transparent.
     bool menuBar = false;
+    bool menuBarMonochrome = true; // single-colour app icons on the top bar only
     std::wstring menuBarStyle = L"light";
-    std::vector<std::wstring> menuBarItems{std::begin(kMenuBarItems), std::end(kMenuBarItems)}; // shown on its right (kMenuBarItems)
+    std::vector<std::wstring> menuBarItems{std::begin(kMenuBarDefaultItems), std::end(kMenuBarDefaultItems)}; // shown on its right (kMenuBarItems)
     std::vector<PinnedApp> menuBarApps; // apps kept on the menu bar, left of its entries (max 16)
     std::vector<std::wstring> controlRows{L"wide:stage"}; // the control centre's optional modules in rows (control_rows.h)
     int controlButtonSize = 60; // a round button's diameter there, DIP (56..70; its row is 70 tall)
@@ -148,11 +155,13 @@ struct Settings {
     bool clickWindowPicker = false;
     bool taskbarAppVolume = false; // wheel: app volume; Ctrl+left click: app mute
     double taskbarAppVolumeStep = 2; // percentage points per wheel notch (integer, 1..20)
+    bool touchGestures = true;       // touch: tap icons, swipe inward for Start, swipe outward for notifications
     // Notifications (Atrium's own cards above the bell).
     double notifyTimeout = 6;        // seconds a popup stays (3..30)
     bool notifyAlways = false;       // popups stay until dismissed (ignores notifyTimeout)
     std::wstring notifyPlacement = L"dock"; // dock (default) | topLeft | topRight | bottomLeft | bottomRight (the main screen's)
     bool notifyHideBody = false;     // privacy: no message text; cards excluded from screen capture
+    bool notifyShowIcon = true;      // show the sender's app icon on the left of each notification card
     bool notifyFullscreen = false;   // popups also over full-screen apps (never games)
     bool imeStatus = true;           // the status icon shows the foreground window's input language (issue #56)
     bool imeBubble = true;           // with imeStatus: a change is announced by a bubble rising from the bottom while the bar is hidden
@@ -167,11 +176,21 @@ struct Settings {
     // An app asking for attention (a new message: its window or tray icon flashing) on the bar.
     bool attentionLight = true;      // its icon's plate lit white until it is opened
     bool attentionBounce = false;    // its icon hops a few times
+    // Moonrise: while the bar is hidden, an app's icon rises from a thin sea at
+    // the Dock's screen edge like a buoy. Function switches only; the numeric
+    // feel stays at the compiled defaults in BuoyTuning.
+    bool moonrise = true;
+    bool moonriseGameHide = true;
+    bool moonClickThrough = false;
+    bool moonNoAutoFall = false;      // keep a clicked-in low-float buoy afloat
+    std::wstring moonQuality = L"balanced"; // balanced | best | none
+    std::wstring moonEdge = L"dock";        // dock (follow the bar) | bottom (fixed)
     bool barBadges = true;           // unread count badges on taskbar icons
     // Three independent modules: the bar (with its popups and Atrium's notification cards), the
     // desktop widgets and Stage Manager. Any of them may run alone.
     bool bar = true;                 // the glass bar; off: Windows' own taskbar and banners stay in charge
     bool widgets = true;             // desktop widgets (their layout is widgets.json)
+    std::wstring widgetDisplayMode = L"all"; // all (every connected display) | desktop (desktopDisplay only)
     bool widgetsOnRight = false;     // mirror the logical grid without rewriting widgets.json
     std::wstring widgetBackdrop = L"desktop"; // the widgets' glass: desktop (captured live, D38) | wallpaper (the files, least work)
     // Stage Manager (ui/stage_manager.h): the app in front on the stage, the others in a strip at the side.
@@ -209,6 +228,7 @@ struct Settings {
     bool winNumbers = false;         // Win + 1..9, 0 open the bar's apps
     bool trayHost = true;            // Atrium receives the apps' tray icons itself (shell/tray_host.h)
     bool remoteVisible = false;      // remote-control apps see Atrium; the glass shows the wallpaper
+    bool remoteAuto = true; // recognize RustDesk and UU unless forced on
     bool pauseDuringGames = false;   // suspend Atrium while a game runs; resume when it exits
     bool startOnLogin = true;        // independent of starting/stopping the current session
     std::wstring startupMode = L"run"; // run (HKCU Run entry) | task (Task Scheduler logon task)

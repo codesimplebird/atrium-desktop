@@ -10,8 +10,10 @@
 #include "icon_image.h"
 #include "render/glass_panel.h"
 #include "render/ime_glyph.h"
-#include "ui/canvas_cache.h"
+#include "render/round_stroke.h"
+#include "render/wifi_glyph.h"
 #include "ui/popup_theme.h"
+#include "ui/touch_gestures.h"
 
 #include <windows.h>
 #include <d2d1_3.h>
@@ -32,17 +34,6 @@
 #include <vector>
 
 namespace atrium {
-
-// Pure glass-readiness state predicates (tested in panel_fixes).
-inline bool AcceptGlassReadyMessage(bool glassReady, bool visible, bool hiding, unsigned msgShown, unsigned activeShown)
-{
-    return !glassReady && (visible || hiding) && msgShown != 0 && msgShown == activeShown;
-}
-
-inline bool ShouldUsePlainPanel(bool hasHost, bool glassReady, double nowMs, double shownMs, double waitMs)
-{
-    return !hasHost || (!glassReady && (nowMs - shownMs) > waitMs);
-}
 
 // A piece of glass in a popup: content coordinates, DIP.
 struct ShapeDip {
@@ -100,6 +91,7 @@ public:
     void Circle(float cx, float cy, float radius, D2D1_COLOR_F c);
     // A rounded rectangle filled from `a` to `b`, top to bottom (or left to right).
     void Gradient(D2D1_RECT_F r, float radius, D2D1_COLOR_F a, D2D1_COLOR_F b, bool vertical = true);
+    void Gradient(D2D1_RECT_F r, float radius, std::span<const D2D1_GRADIENT_STOP> stops, bool vertical);
     // A crescent: the disc (cx, cy, radius) less the disc of `cut` moved by (dx, dy).
     void Crescent(float cx, float cy, float radius, float dx, float dy, float cut, D2D1_COLOR_F c);
     // A filled polygon; `round` > 0 rounds its corners, growing it by that much on every side.
@@ -123,6 +115,7 @@ public:
     std::vector<D2D1_RECT_F> TextRange(const std::wstring& s, D2D1_RECT_F r, float size, DWRITE_FONT_WEIGHT w, size_t from, size_t to);
     // An icon by a stable cache key; `image` is only read the first time.
     void Image(const std::wstring& key, const IconImage& image, D2D1_RECT_F r, float opacity = 1);
+    void ImageMask(const std::wstring& key, const IconImage& mask, D2D1_RECT_F r, D2D1_COLOR_F color);
     void ImageCircle(const std::wstring& key, const IconImage& image, D2D1_RECT_F r);
     // Part of an image (`source`, px of the image) drawn onto the quadrilateral `quad` (DIP: its corners
     // for the source's top left, top right, bottom right, bottom left), cached as Image caches it.
@@ -130,6 +123,7 @@ public:
     // An image as Image draws it into `r`, then through `perspective`: a 4x4 transform in px of the
     // content (what Px gives), before the group's transform.
     void ImagePerspective(const std::wstring& key, const IconImage& image, D2D1_RECT_F r, const D2D1_MATRIX_4X4_F& perspective, float opacity = 1);
+    void WarmImage(const std::wstring& key, const IconImage& image);
     bool Cached(const std::wstring& key) const;
     // A press ripple: a soft disc growing from (x, y) inside the rounded
     // rectangle r, at progress t (0..1).
@@ -150,8 +144,6 @@ public:
 
 private:
     ID2D1Bitmap* Bitmap(const std::wstring& key, const IconImage& image); // cached under key
-    CanvasGeometries& Geometries();
-    ID2D1Factory* Factory(); // the shared factory, or null while there is no device
     IDWriteTextFormat* Format(float px, DWRITE_FONT_WEIGHT w, bool glyph, int align, bool wrap);
     D2D1_COLOR_F InkAt(D2D1_RECT_F r, D2D1_COLOR_F c, D2D1_COLOR_F& haloInk) const; // c, and its halo, for what is under r
     ID2D1SolidColorBrush* Brush(D2D1_COLOR_F c);
@@ -225,18 +217,29 @@ public:
     // Separate pieces of glass (content DIP), back to front; empty: the whole
     // content with the radius. Published to the glass when they change.
     void SetShapes(const std::vector<ShapeDip>& shapes, bool animating = false);
+    // One-shot content: drop any frame-pump request after this paint. A timer
+    // (Moonrise's 60 fps watchdog) then owns the next content frame.
+    void StopFramePump() { frameWanted_ = false; }
     // A press at (x, y) DIP in content coordinates: the glass ripples from there.
     void Ripple(float x, float y);
     POINT ScreenToContent(POINT screen) const { return POINT{screen.x - rect_.left, screen.y - rect_.top}; }
     POINT ContentToScreen(POINT content) const { return POINT{content.x + rect_.left, content.y + rect_.top}; }
+    bool TouchDown() const { return touchPan_.TouchDown(); }
     // Drops an image Canvas::Image cached under `key` (it is replaced by another).
-    void ForgetImage(const std::wstring& key) { bitmaps_.erase(key); }
+    void ForgetImage(const std::wstring& key)
+    {
+        if (const auto it = bitmaps_.find(key); it != bitmaps_.end()) {
+            bitmapBytes_ -= it->second.bytes;
+            bitmaps_.erase(it);
+        }
+    }
 
 private:
     friend class Canvas;
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     bool HandleFrameMessage(UINT m, WPARAM w);
     bool HandleMouse(UINT m, LPARAM& l);
+    bool HandleTouchPan(UINT m, WPARAM w, LPARAM l);
     void Paint();      // the frame now, unless one is being drawn: then the one after
     void PaintFrame();
     bool PrepareSwapTarget(int w, int h);
@@ -283,6 +286,7 @@ private:
     bool releaseResize_ = false;
     unsigned presentGen_ = 0;
     double paintMs_ = 0;
+    TouchPanTracker touchPan_;
     // An animation's frames, logged when it ends (smoothness checks).
     struct Burst {
         double start = 0, last = 0, maxGap = 0, maxPaint = 0;
@@ -334,10 +338,20 @@ private:
     winrt::com_ptr<ID2D1CommandList> roundedMask_;
     D2D1_RECT_F roundedMaskRect_{};
     float roundedMaskRadius_ = 0;
+    static constexpr size_t kMaxBitmapBytes = 24ULL * 1024 * 1024;
+    static constexpr size_t kMaxBitmapCount = 256;
+    struct CachedBitmap {
+        winrt::com_ptr<ID2D1Bitmap> bitmap;
+        size_t bytes = 0;
+        uint64_t lastUsed = 0;
+    };
     std::map<std::tuple<int, int, bool, int, bool>, winrt::com_ptr<IDWriteTextFormat>> formats_;
-    std::map<std::wstring, winrt::com_ptr<ID2D1Bitmap>> bitmaps_;
+    std::map<std::wstring, CachedBitmap> bitmaps_;
+    size_t bitmapBytes_ = 0;
+    uint64_t bitmapUseSeq_ = 0;
     ImeGlyphCache imeGlyphs_;
-    CanvasBrushes brushes_;
+    WifiGlyphCache wifiGlyphs_;
+    RoundStrokeCache roundStroke_;
 };
 
 } // namespace atrium

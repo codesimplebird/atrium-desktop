@@ -186,7 +186,7 @@ bool MonitorCapture::Start(bool throwOnError)
         pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device_, format, kBuffers, size_);
         active_ = std::make_shared<std::atomic<bool>>(true);
         token_ = pool_.FrameArrived([active = active_, frameEvent = frameEvent_](auto&&, auto&&) {
-            if (active->load(std::memory_order_acquire))
+            if (active->load(std::memory_order_acquire) && frameEvent)
                 SetEvent(frameEvent);
         });
         session_ = pool_.CreateCaptureSession(item);
@@ -250,8 +250,6 @@ ID3D11Texture2D* MonitorCapture::Acquire()
     Release();
     if (paused_ || !pool_)
         return nullptr;
-    if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_))
-        return nullptr;
     wgc::Direct3D11CaptureFrame latest{nullptr};
     try {
         while (auto f = pool_.TryGetNextFrame()) {
@@ -261,6 +259,10 @@ ID3D11Texture2D* MonitorCapture::Acquire()
         }
         if (!latest)
             return nullptr;
+        if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_)) {
+            latest.Close();
+            return nullptr;
+        }
         auto cs = latest.ContentSize();
         if (cs.Width <= 0 || cs.Height <= 0) {
             latest.Close();
@@ -405,15 +407,16 @@ void DuplicationCapture::SetPaused(bool paused)
             Log(L"capture: paused (DXGI Desktop Duplication)");
         }
         lost_ = false;
+        return;
     }
+    if (!dup_)
+        lost_ = true;
 }
 
 ID3D11Texture2D* DuplicationCapture::Acquire()
 {
     Release();
     if (paused_ || lost_ || !dup_)
-        return nullptr;
-    if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_))
         return nullptr;
 
     DXGI_OUTDUPL_FRAME_INFO info{};
@@ -431,8 +434,14 @@ ID3D11Texture2D* DuplicationCapture::Acquire()
     acquired_ = true;
     if (info.LastPresentTime.QuadPart != 0)
         texture_ = resource.try_as<ID3D11Texture2D>();
-    if (!texture_)
+    if (!texture_) {
         Release(); // Pointer-only updates also own a frame.
+        return nullptr;
+    }
+    if (!RefreshCaptureColorInfo(monitor_, baselineAdvancedColor_, sdrWhiteScale_, colorCheckedMs_, lost_)) {
+        Release();
+        return nullptr;
+    }
     return texture_.get();
 }
 

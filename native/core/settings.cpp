@@ -192,6 +192,7 @@ void ReadBarSettingsJson(const json::JsonObject& o, Settings& s)
     num(L"nearEnter", s.nearEnter);
     num(L"nearLeave", s.nearLeave);
     flag(L"notifyHideBody", s.notifyHideBody);
+    flag(L"notifyShowIcon", s.notifyShowIcon);
     flag(L"notifyFullscreen", s.notifyFullscreen);
     flag(L"imeStatus", s.imeStatus);
     flag(L"imeBubble", s.imeBubble);
@@ -217,6 +218,14 @@ void ReadModuleSettingsJson(const json::JsonObject& o, Settings& s)
     flag(L"notifyDingTalk", s.notifyDingTalk);
     flag(L"attentionLight", s.attentionLight);
     flag(L"attentionBounce", s.attentionBounce);
+    flag(L"moonrise", s.moonrise);
+    flag(L"moonriseGameHide", s.moonriseGameHide);
+    flag(L"moonClickThrough", s.moonClickThrough);
+    flag(L"moonNoAutoFall", s.moonNoAutoFall);
+    if (o.HasKey(L"moonQuality") && o.GetNamedValue(L"moonQuality").ValueType() == json::JsonValueType::String)
+        s.moonQuality = std::wstring(o.GetNamedString(L"moonQuality"));
+    if (o.HasKey(L"moonEdge") && o.GetNamedValue(L"moonEdge").ValueType() == json::JsonValueType::String)
+        s.moonEdge = std::wstring(o.GetNamedString(L"moonEdge"));
     flag(L"barBadges", s.barBadges);
     flag(L"bar", s.bar);
     flag(L"widgets", s.widgets);
@@ -245,6 +254,14 @@ void ReadModuleSettingsJson(const json::JsonObject& o, Settings& s)
     flag(L"trayHost", s.trayHost);
     ReadStringArrayJson(o, L"stageExcluded", s.stageExcluded);
     flag(L"remoteVisible", s.remoteVisible);
+    if (!o.HasKey(L"remoteAuto") && (o.HasKey(L"rustDeskAuto") || o.HasKey(L"uuAuto"))) {
+        bool rust = false, uu = false;
+        flag(L"rustDeskAuto", rust);
+        flag(L"uuAuto", uu);
+        s.remoteAuto = rust || uu;
+    } else {
+        flag(L"remoteAuto", s.remoteAuto);
+    }
     flag(L"pauseDuringGames", s.pauseDuringGames);
     flag(L"winKeyStart", s.winKeyStart);
     flag(L"winNumbers", s.winNumbers);
@@ -292,12 +309,14 @@ void ReadExtrasSettingsJson(const json::JsonObject& o, Settings& s)
         if (o.HasKey(k) && o.GetNamedValue(k).ValueType() == json::JsonValueType::String)
             v = std::wstring(o.GetNamedString(k));
     };
+    flag(L"launchpad", s.launchpad);
     flag(L"showLaunchpad", s.showLaunchpad);
     str(L"launchpadMaterial", s.launchpadMaterial);
     str(L"launchpadLayout", s.launchpadLayout);
     str(L"launchpadShortcut", s.launchpadShortcut);
     flag(L"launchpadHideLabels", s.launchpadHideLabels);
     flag(L"spotlight", s.spotlight);
+    flag(L"showSpotlight", s.showSpotlight);
     str(L"spotlightShortcut", s.spotlightShortcut);
     flag(L"showNowPlaying", s.showNowPlaying);
     flag(L"nowPlayingShowPaused", s.nowPlayingShowPaused);
@@ -451,12 +470,14 @@ void WriteExtrasJson(const json::JsonObject& o, const Settings& s)
 {
     auto flag = [&](const wchar_t* k, bool v) { o.SetNamedValue(k, json::JsonValue::CreateBooleanValue(v)); };
     auto str = [&](const wchar_t* k, const std::wstring& v) { o.SetNamedValue(k, json::JsonValue::CreateStringValue(v)); };
+    flag(L"launchpad", s.launchpad);
     flag(L"showLaunchpad", s.showLaunchpad);
     str(L"launchpadMaterial", s.launchpadMaterial);
     str(L"launchpadLayout", s.launchpadLayout);
     str(L"launchpadShortcut", s.launchpadShortcut);
     flag(L"launchpadHideLabels", s.launchpadHideLabels);
     flag(L"spotlight", s.spotlight);
+    flag(L"showSpotlight", s.showSpotlight);
     str(L"spotlightShortcut", s.spotlightShortcut);
     flag(L"showNowPlaying", s.showNowPlaying);
     flag(L"nowPlayingShowPaused", s.nowPlayingShowPaused);
@@ -482,6 +503,7 @@ void WriteSystemJson(const json::JsonObject& o, const Settings& s)
     str(L"barEdge", s.barEdge);
     str(L"statusStyle", s.statusStyle);
     flag(L"menuBar", s.menuBar);
+    flag(L"menuBarMonochrome", s.menuBarMonochrome);
     str(L"menuBarStyle", s.menuBarStyle);
     WriteStringArrayJson(o, L"menuBarItems", s.menuBarItems);
     WriteStringArrayJson(o, L"controlRows", s.controlRows);
@@ -496,12 +518,14 @@ void WriteSystemJson(const json::JsonObject& o, const Settings& s)
     flag(L"clickWindowPicker", s.clickWindowPicker);
     flag(L"taskbarAppVolume", s.taskbarAppVolume);
     num(L"taskbarAppVolumeStep", s.taskbarAppVolumeStep);
+    flag(L"touchGestures", s.touchGestures);
     num(L"notifyTimeout", s.notifyTimeout);
     flag(L"notifyAlways", s.notifyAlways);
     num(L"nearEnter", s.nearEnter);
     num(L"nearLeave", s.nearLeave);
     str(L"notifyPlacement", s.notifyPlacement);
     flag(L"notifyHideBody", s.notifyHideBody);
+    flag(L"notifyShowIcon", s.notifyShowIcon);
     flag(L"notifyFullscreen", s.notifyFullscreen);
     flag(L"imeStatus", s.imeStatus);
     flag(L"imeBubble", s.imeBubble);
@@ -515,9 +539,16 @@ void WriteSystemJson(const json::JsonObject& o, const Settings& s)
     flag(L"notifyDingTalk", s.notifyDingTalk);
     flag(L"attentionLight", s.attentionLight);
     flag(L"attentionBounce", s.attentionBounce);
+    flag(L"moonrise", s.moonrise);
+    flag(L"moonriseGameHide", s.moonriseGameHide);
+    flag(L"moonClickThrough", s.moonClickThrough);
+    flag(L"moonNoAutoFall", s.moonNoAutoFall);
+    str(L"moonQuality", s.moonQuality);
+    str(L"moonEdge", s.moonEdge);
     flag(L"barBadges", s.barBadges);
     flag(L"bar", s.bar);
     flag(L"widgets", s.widgets);
+    str(L"widgetDisplayMode", s.widgetDisplayMode);
     flag(L"widgetsOnRight", s.widgetsOnRight);
     str(L"widgetBackdrop", s.widgetBackdrop);
     str(L"widgetMaterial", s.widgetMaterial);
@@ -551,6 +582,7 @@ void WriteSystemJson(const json::JsonObject& o, const Settings& s)
     flag(L"hideBanners", s.hideBanners);
     flag(L"trayHost", s.trayHost);
     flag(L"remoteVisible", s.remoteVisible);
+    flag(L"remoteAuto", s.remoteAuto);
     flag(L"pauseDuringGames", s.pauseDuringGames);
     flag(L"winKeyStart", s.winKeyStart);
     flag(L"winNumbers", s.winNumbers);
@@ -597,6 +629,8 @@ void NormalizeLaunchers(Settings& s)
 
 void NormalizeWidgetSettings(Settings& s)
 {
+    if (s.widgetDisplayMode != L"desktop")
+        s.widgetDisplayMode = L"all";
     if (s.widgetBackdrop != L"wallpaper")
         s.widgetBackdrop = L"desktop";
     if (s.widgetMaterial != L"dusk" && s.widgetMaterial != L"color")
@@ -635,6 +669,10 @@ void Settings::Clamp()
     c(iconSpacing, 2, 40, d.iconSpacing);
     c(magnify, 1, 2, d.magnify);
     c(notifyTimeout, 3, 30, d.notifyTimeout);
+    if (moonQuality != L"best" && moonQuality != L"none")
+        moonQuality = L"balanced";
+    if (moonEdge != L"bottom")
+        moonEdge = L"dock";
     c(taskbarAppVolumeStep, 1, 20, d.taskbarAppVolumeStep);
     taskbarAppVolumeStep = std::round(taskbarAppVolumeStep);
     c(nearEnter, 2, 160, d.nearEnter);
@@ -726,6 +764,7 @@ bool Settings::FromJson(const std::wstring& text, const Settings& base, Settings
         if (o.HasKey(key) && o.GetNamedValue(key).ValueType() == json::JsonValueType::String)
             value = std::wstring(o.GetNamedString(key));
     };
+    str(L"widgetDisplayMode", s.widgetDisplayMode);
     str(L"widgetBackdrop", s.widgetBackdrop);
     str(L"widgetMaterial", s.widgetMaterial);
     str(L"widgetLocationMode", s.widgetLocationMode);
@@ -744,6 +783,7 @@ bool Settings::FromJson(const std::wstring& text, const Settings& base, Settings
     str(L"barEdge", s.barEdge);
     str(L"statusStyle", s.statusStyle);
     flag(L"menuBar", s.menuBar);
+    flag(L"menuBarMonochrome", s.menuBarMonochrome);
     str(L"menuBarStyle", s.menuBarStyle);
     ReadStringArrayJson(o, L"menuBarItems", s.menuBarItems);
     if (o.HasKey(L"controlButtonSize") && o.GetNamedValue(L"controlButtonSize").ValueType() == json::JsonValueType::Number) {
@@ -769,6 +809,7 @@ bool Settings::FromJson(const std::wstring& text, const Settings& base, Settings
     flag(L"windowsContextMenu", s.windowsContextMenu);
     flag(L"clickWindowPicker", s.clickWindowPicker);
     flag(L"taskbarAppVolume", s.taskbarAppVolume);
+    flag(L"touchGestures", s.touchGestures);
     str(L"notifyPlacement", s.notifyPlacement);
     str(L"startupMode", s.startupMode);
     ReadPinsJson(o, s);

@@ -96,6 +96,8 @@ public sealed partial class MainWindow : Window, IDisposable
     public MainWindow(int startPage = -1)
     {
         InitializeComponent();
+        SettingsSearch.PlaceholderText = Loc.T("Search settings");
+        AutomationProperties.SetName(SettingsSearch, Loc.T("Search settings"));
         InitSidebarFade();
         InitMenuBarPage();
         AutomationProperties.SetAutomationId(SaveButton, "SaveButton");
@@ -155,7 +157,15 @@ public sealed partial class MainWindow : Window, IDisposable
             if (message == App.CloseForUninstallMessage) { _client.Dispose(); Close(); return IntPtr.Zero; }
             if (message == 0x02E0) UpdateWindowMinimumSize((uint)(wparam.ToUInt64() & 0xFFFF), lparam);
             if (message is 0x007E or 0x02E0 || (message == 0x001A && wparam.ToUInt64() == 0x002F))
-                DispatcherQueue.TryEnqueue(() => { RefreshDisplays(); UpdateWindowMinimumSize(); }); // hotplug, DPI or work-area changed
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_session.Closed) return;
+                    RefreshDisplays();
+                    UpdateWindowMinimumSize();
+                }); // hotplug, DPI or work-area changed
+            }
+
             return DefSubclassProc(handle, message, wparam, lparam);
         };
         SetWindowSubclass(hwnd, _updateMessage, 1, UIntPtr.Zero);
@@ -166,8 +176,8 @@ public sealed partial class MainWindow : Window, IDisposable
             RemoveProp(hwnd, App.WindowProp);
             RemoveWindowSubclass(hwnd, _updateMessage, 1);
             UnsubscribeTheme();
+            UnsubscribeHero();
             _updateCheck?.Cancel();
-            _updatesClosed = true;
             _session.Close();
             _downloadTimer?.Stop();
             _reconnectTimer?.Stop();
@@ -250,11 +260,12 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         TintButton.Flyout?.Hide();
         RemoveProp(WinRT.Interop.WindowNative.GetWindowHandle(this), App.WindowProp);
-        _updatesClosed = true;
         UnsubscribeTheme();
+        UnsubscribeHero();
         _session.Close();
         _updateCheck?.Cancel();
         _downloadTimer?.Stop();
+        _reconnectTimer?.Stop();
         _settingsWatcher?.Dispose();
         _settingsWatcher = null;
         _widgetWatcher?.Dispose();
@@ -319,8 +330,8 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             var ring = new Microsoft.UI.Xaml.Shapes.Ellipse
             {
-                Width = 28,
-                Height = 28,
+                Width = 24,
+                Height = 24,
                 Stroke = Tokens.Brush("AccentBrush"),
                 StrokeThickness = 2,
                 Opacity = 0,
@@ -328,19 +339,21 @@ public sealed partial class MainWindow : Window, IDisposable
             };
             var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
             {
-                Width = 22,
-                Height = 22,
+                Width = 18,
+                Height = 18,
                 Fill = new SolidColorBrush(TintColor(rgb)),
                 Stroke = Tokens.Brush("CardStrokeBrush"),
                 StrokeThickness = 1,
             };
             var button = new Button
             {
-                Content = new Grid { Width = 28, Height = 28, Children = { dot, ring } },
+                Content = new Grid { Width = 24, Height = 24, Children = { dot, ring } },
                 Style = (Style)Application.Current.Resources["IconButtonStyle"],
-                Width = 32,
-                Height = 32,
-                CornerRadius = new CornerRadius(16),
+                MinWidth = 0,
+                MinHeight = 0,
+                Width = 26,
+                Height = 26,
+                CornerRadius = new CornerRadius(13),
             };
             AutomationProperties.SetName(button, Loc.F("Tint {0}", Loc.T(name)));
             ToolTipService.SetToolTip(button, Loc.T(name));
@@ -392,6 +405,17 @@ public sealed partial class MainWindow : Window, IDisposable
         DesktopSwitch.IsOn = CurrentSettings.ShowDesktop;
         AttentionLightSwitch.IsOn = CurrentSettings.AttentionLight;
         AttentionBounceSwitch.IsOn = CurrentSettings.AttentionBounce;
+        MoonriseSwitch.IsOn = CurrentSettings.Moonrise;
+        MoonriseGameHideSwitch.IsOn = CurrentSettings.MoonriseGameHide;
+        MoonClickThroughSwitch.IsOn = CurrentSettings.MoonClickThrough;
+        MoonNoAutoFallSwitch.IsOn = CurrentSettings.MoonNoAutoFall;
+        (CurrentSettings.MoonQuality switch
+        {
+            "best" => MoonQualityBest,
+            "none" => MoonQualityNone,
+            _ => MoonQualityBalanced,
+        }).IsChecked = true;
+        (CurrentSettings.MoonEdge == "bottom" ? MoonEdgeBottom : MoonEdgeDock).IsChecked = true;
         BarBadgesSwitch.IsOn = CurrentSettings.BarBadges;
         AutoWidthSwitch.IsOn = CurrentSettings.AutoWidth;
         UpdateWidthSliderRange();
@@ -401,6 +425,7 @@ public sealed partial class MainWindow : Window, IDisposable
         UpdateRiseNearDependent();
         RunningSwitch.IsOn = CurrentSettings.ShowRunning;
         ClickWindowPickerSwitch.IsOn = CurrentSettings.ClickWindowPicker;
+        TouchGesturesSwitch.IsOn = CurrentSettings.TouchGestures;
         TaskbarAppVolumeSwitch.IsOn = CurrentSettings.TaskbarAppVolume;
         TaskbarAppVolumeOptions.Visibility = CurrentSettings.TaskbarAppVolume ? Visibility.Visible : Visibility.Collapsed;
         GenieSwitch.IsOn = CurrentSettings.GenieMinimize;
@@ -408,6 +433,7 @@ public sealed partial class MainWindow : Window, IDisposable
         GenieSpeedRow.Visibility = CurrentSettings.GenieMinimize ? Visibility.Visible : Visibility.Collapsed;
         (CurrentSettings.GenieSpeed switch
         { "fastest" => GenieSpeedFastest, "fast" => GenieSpeedFast, "slow" => GenieSpeedSlow, _ => GenieSpeedNormal }).IsChecked = true;
+        NotifyShowIconSwitch.IsOn = CurrentSettings.NotifyShowIcon;
         HideBodySwitch.IsOn = CurrentSettings.NotifyHideBody;
         NotifyFullscreenSwitch.IsOn = CurrentSettings.NotifyFullscreen;
         ImeStatusSwitch.IsOn = CurrentSettings.ImeStatus;
@@ -525,6 +551,7 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         s.ShowTray = TraySwitch.IsOn;
         s.TrayHost = TrayHostSwitch.IsOn;
+        MainSystem.RefreshRemoteNote(s.TrayHost);
         s.ShowStatus = StatusSwitch.IsOn;
         s.ShowNotifications = NotificationsSwitch.IsOn;
         s.ShowDesktop = DesktopSwitch.IsOn;
@@ -532,6 +559,26 @@ public sealed partial class MainWindow : Window, IDisposable
         s.AttentionBounce = AttentionBounceSwitch.IsOn;
         s.BarBadges = BarBadgesSwitch.IsOn;
     });
+
+    private void OnMoonriseToggled(object sender, RoutedEventArgs e) => Set(s => s.Moonrise = MoonriseSwitch.IsOn);
+    private void OnMoonriseGameHideToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        Set(s => s.MoonriseGameHide = MoonriseGameHideSwitch.IsOn);
+    }
+    private void OnMoonNoAutoFallToggled(object sender, RoutedEventArgs e) => Set(s => s.MoonNoAutoFall = MoonNoAutoFallSwitch.IsOn);
+    private void OnMoonClickThroughToggled(object sender, RoutedEventArgs e) => Set(s => s.MoonClickThrough = MoonClickThroughSwitch.IsOn);
+    private void OnMoonQualityChecked(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        string tag = (sender as FrameworkElement)?.Tag as string ?? "balanced";
+        Set(s => s.MoonQuality = tag is "best" or "none" ? tag : "balanced");
+    }
+    private void OnMoonEdgeChecked(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        Set(s => s.MoonEdge = (sender as FrameworkElement)?.Tag as string == "bottom" ? "bottom" : "dock");
+    }
 
     private void OnHoverRiseToggled(object sender, RoutedEventArgs e)
     {
@@ -606,6 +653,7 @@ public sealed partial class MainWindow : Window, IDisposable
         TaskbarAppVolumeOptions.Visibility = x.TaskbarAppVolume ? Visibility.Visible : Visibility.Collapsed;
     });
     private void OnClickWindowPickerToggled(object s, RoutedEventArgs e) => Set(x => x.ClickWindowPicker = ClickWindowPickerSwitch.IsOn);
+    private void OnTouchGesturesToggled(object s, RoutedEventArgs e) => Set(x => x.TouchGestures = TouchGesturesSwitch.IsOn);
     private void OnGenieToggled(object s, RoutedEventArgs e) => Set(x =>
     {
         x.GenieMinimize = GenieSwitch.IsOn;
@@ -667,14 +715,14 @@ public sealed partial class MainWindow : Window, IDisposable
         RevertButton.Visibility = SaveButton.Visibility = Visibility.Collapsed;
         ShowSaveBar(true);
         await Task.Delay(1600);
-        if (id == _flashId) ShowSaveBar(false);
+        if (!_session.Closed && id == _flashId) ShowSaveBar(false);
     }
 
     // At most one preview in flight; the newest state is sent when it returns,
     // so dragging a slider never queues up stale frames.
     private async void SchedulePreview()
     {
-        if (!_session.Initialized || !_client.Connected || _updatesClosed || _session.HasPinOverflow) return;
+        if (!_session.Initialized || !_client.Connected || _session.Closed || _session.HasPinOverflow) return;
         if (_previewBusy) { _previewPending = true; return; }
         _previewBusy = true;
         do
@@ -683,9 +731,9 @@ public sealed partial class MainWindow : Window, IDisposable
             if (!_session.Initialized || _session.HasPinOverflow) break;
             await _client.PreviewAsync(CurrentSettings.Clone());
             await Task.Delay(16);
-        } while (_previewPending && _session.Initialized && !_updatesClosed && !_session.HasPinOverflow);
+        } while (_previewPending && _session.Initialized && !_session.Closed && !_session.HasPinOverflow);
         _previewBusy = false;
-        if (!_updatesClosed && !_client.Connected) ShowStatus(false);
+        if (!_session.Closed && !_client.Connected) ShowStatus(false);
     }
 
     private async void OnSave(object sender, RoutedEventArgs e) { if (_session.Initialized && _saveTask == null) await SaveAsync(); }
@@ -705,7 +753,7 @@ public sealed partial class MainWindow : Window, IDisposable
         finally
         {
             if (ReferenceEquals(_saveTask, task)) _saveTask = null;
-            if (!_updatesClosed && !_session.Closed)
+            if (!_session.Closed)
             {
                 RevertButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges;
                 SaveButton.IsEnabled = _session.Initialized && _session.HasUnsavedChanges && !_session.HasPinOverflow;
@@ -720,7 +768,7 @@ public sealed partial class MainWindow : Window, IDisposable
         var sent = _session.Draft.Clone();
         bool languageChanged = sent.Language != _session.Saved.Language;
         var result = await _client.CommitAsync(sent.Clone(), _session.InstanceId, _session.Revision);
-        if (_updatesClosed || _session.Closed) return false;
+        if (_session.Closed) return false;
         if (result.IsConflict && result.ServerSaved != null)
         {
             _session.ApplyConflict(result.ServerSaved, result.Revision, result.InstanceId);
@@ -795,9 +843,16 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             CurrentSettings.NotifyTimeout = d.NotifyTimeout;
             CurrentSettings.NotifyAlways = d.NotifyAlways;
+            CurrentSettings.NotifyShowIcon = d.NotifyShowIcon;
             CurrentSettings.NotifyHideBody = d.NotifyHideBody;
             CurrentSettings.NotifyFullscreen = d.NotifyFullscreen;
             CurrentSettings.NotifyPlacement = d.NotifyPlacement;
+            CurrentSettings.Moonrise = d.Moonrise;
+            CurrentSettings.MoonriseGameHide = d.MoonriseGameHide;
+            CurrentSettings.MoonClickThrough = d.MoonClickThrough;
+            CurrentSettings.MoonNoAutoFall = d.MoonNoAutoFall;
+            CurrentSettings.MoonQuality = d.MoonQuality;
+            CurrentSettings.MoonEdge = d.MoonEdge;
         }
         LoadIntoControls();
         Changed();
@@ -833,7 +888,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private void FollowSystemTheme()
     {
-        if (_updatesClosed || App.ThemeOverride != null) return;
+        if (_session.Closed || App.ThemeOverride != null) return;
         var background = _colors.GetColorValue(UIColorType.Background);
         bool dark = background.R + background.G + background.B < 3 * 128;
         RootGrid.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;

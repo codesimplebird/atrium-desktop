@@ -10,6 +10,7 @@
 #include "../motion.h"
 #include "../settings.h"
 #include "glass_renderer.h"
+#include "panel_glass_host.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,7 +49,7 @@ D2D1_COLOR_F FadeColor(D2D1_COLOR_F c, float a)
 }
 
 void DrawConnectionSymbol(ID2D1DeviceContext2* d2d, IDWriteTextFormat* glyphFmt, ID2D1SolidColorBrush* brush, const SystemStatus& st, float cx, float cy,
-                          float fanRadius, D2D1_COLOR_F ink, D2D1_RECT_F textBox)
+                          float fanRadius, D2D1_COLOR_F ink, D2D1_RECT_F textBox, WifiGlyphCache* wifiCache)
 {
     const wchar_t* glyph = st.airplane && !st.connected ? L"\uE709" : st.connected && !st.wifi ? L"\uE839" : nullptr;
     if (glyph) {
@@ -59,7 +60,7 @@ void DrawConnectionSymbol(ID2D1DeviceContext2* d2d, IDWriteTextFormat* glyphFmt,
         return;
     }
     const int lit = !st.connected ? -1 : WifiSteps(st.signal);
-    DrawWifiFan(d2d, brush, cx, cy, fanRadius, lit, ink, FadeColor(ink, lit < 0 ? 0.32f : 0.24f));
+    DrawWifiFan(d2d, brush, cx, cy, fanRadius, lit, ink, FadeColor(ink, lit < 0 ? 0.32f : 0.24f), wifiCache);
 }
 
 void DrawStatusGlyph(ID2D1DeviceContext2* d2d, IDWriteTextFormat* fmt, ID2D1SolidColorBrush* brush, const wchar_t* glyph, D2D1_RECT_F box, D2D1_COLOR_F ink)
@@ -195,6 +196,14 @@ void DrawChargingBolt(ID2D1DeviceContext2* d2d, ID2D1Factory* factory, ID2D1Soli
     d2d->SetTransform(previous);
 }
 
+void DrawStatusBacking(ID2D1DeviceContext2* d2d, ID2D1SolidColorBrush* brush, D2D1_RECT_F plate, float radius, float opacity)
+{
+    if (std::fabs(opacity) < 0.001f)
+        return;
+    brush->SetColor(D2D1::ColorF(opacity > 0 ? 0xFFFFFF : 0x000000, std::fabs(opacity)));
+    FillContinuousRect(d2d, plate, radius, brush);
+}
+
 void DrawItemPlates(ID2D1DeviceContext2* d2d, const BarScene& scene, ID2D1SolidColorBrush* brush, D2D1_COLOR_F wash, const D2D1_RECT_F& plateArea,
                     D2D1_POINT_2F plateAnchor, D2D1_POINT_2F plateShift, float grow, bool magnifying, float hover, float lift, float alert, float appear,
                     double alertSince, double lastMs)
@@ -317,7 +326,9 @@ BarPainter::BarPainter(ID2D1DeviceContext2* d2d, IDWriteFactory3* dwrite)
 
 IDWriteTextFormat* BarPainter::Format(float px, DWRITE_FONT_WEIGHT weight, const wchar_t* family)
 {
-    auto key = std::make_tuple(int(std::lround(px * 4)), int(weight), std::wstring(family ? family : L""));
+    if (!dwrite_)
+        return nullptr;
+    const auto key = std::make_tuple(int(std::lround(px * 4)), int(weight), std::wstring(family ? family : L""));
     auto& f = formats_[key];
     if (!f) {
         if (family)
@@ -337,14 +348,17 @@ ID2D1Bitmap1* BarPainter::BitmapFor(ID2D1DeviceContext2* d2d, const SceneItem& i
 {
     if (!item.image || item.image->Empty())
         return nullptr;
-    auto& b = bitmaps_[item.imageId];
-    if (!b) {
-        const IconImage& img = *item.image;
+    const IconImage& img = *item.image;
+    const size_t rowBytes = static_cast<size_t>(img.width) * 4;
+    if (img.width <= 0 || img.height <= 0 || img.ByteSize() < rowBytes * static_cast<size_t>(img.height))
+        return nullptr;
+    auto& bmp = bitmaps_[item.imageId];
+    if (!bmp) {
         D2D1_BITMAP_PROPERTIES1 bp =
             D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        d2d->CreateBitmap(D2D1::SizeU(UINT32(img.width), UINT32(img.height)), img.Data(), UINT32(img.width * 4), &bp, b.put());
+        d2d->CreateBitmap(D2D1::SizeU(UINT32(img.width), UINT32(img.height)), img.Data(), UINT32(rowBytes), &bp, bmp.put());
     }
-    return b.get();
+    return bmp.get();
 }
 
 float BarPainter::MapX(float u) const { return wave_.MapX(u); }
@@ -373,6 +387,7 @@ bool BarPainter::StepSingleItemMotion(const BarScene& scene, const std::wstring&
 {
     Motion& m = motion_[key];
     m.inScene = true;
+    const float backing = snap ? m.backingTarget : Approach(m.backing, m.backingTarget, dt, 22);
     const float h = Approach(m.hover, scene.hoverKey == key || scene.dragKey == key ? 1.f : 0.f, dt, 18);
     const float p = Approach(m.press, scene.pressedKey == key && scene.dragKey != key ? 1.f : 0.f, dt, 30);
     const float a = Approach(m.appear, 1.f, dt, 10);
@@ -388,6 +403,8 @@ bool BarPainter::StepSingleItemMotion(const BarScene& scene, const std::wstring&
         m.alertSince = -1;
     // The lit plate pulses softly for its first seconds, then stays lit until the app is opened.
     bool moving = lit && nowMs - m.alertSince < kAlertPulseMs;
+    moving |= backing != m.backing;
+    m.backing = backing;
     moving |= h != m.hover || p != m.press || a != m.appear || l != m.lift || d != m.dot || al != m.alert;
     m.alert = al;
     m.hover = h;
@@ -424,7 +441,7 @@ bool BarPainter::StepItemMotions(const BarScene& scene, double nowMs, double dt,
     return moving;
 }
 
-bool BarPainter::PruneLeavingItems(const BarScene& scene, double dt, bool snap)
+bool BarPainter::PruneLeavingItems(const BarScene& scene, double dt, bool snap, bool rebuildLastApps)
 {
     bool moving = false;
     for (auto it = motion_.begin(); it != motion_.end();) {
@@ -452,8 +469,10 @@ bool BarPainter::PruneLeavingItems(const BarScene& scene, double dt, bool snap)
             ++it;
         }
     }
-    for (const auto& it : scene.items)
-        lastApps_[it.key] = it;
+    if (rebuildLastApps) {
+        for (const auto& it : scene.items)
+            lastApps_[it.key] = it;
+    }
     return moving;
 }
 
@@ -474,7 +493,7 @@ bool BarPainter::StepRipple(const BarScene& scene, double nowMs)
     return true;
 }
 
-BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs)
+BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs, uint64_t sceneGen)
 {
     const double dt = lastMs_ == 0 ? 16 : std::clamp(nowMs - lastMs_, 0.0, 100.0);
     lastMs_ = nowMs;
@@ -483,6 +502,11 @@ BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs)
     // across from coordinates of the old window. (The window keeps its width
     // when apps come and go; then the bar's edges and the items slide.)
     const bool snap = scene.edge != lastEdge_ || scene.windowW != lastWindowW_ || scene.bar.top != lastTop_ || scene.bar.bottom != lastBottom_;
+    if (!snap && sceneGen != 0 && sceneGen == lastSceneGen_ && !lastAnimActive_) {
+        anim.music = AnimateMusic(scene, dt);
+        return anim;
+    }
+    const bool rebuildLastApps = (sceneGen == 0 || sceneGen != lastSceneGen_);
     lastEdge_ = scene.edge;
     lastWindowW_ = scene.windowW;
     lastTop_ = scene.bar.top;
@@ -510,7 +534,7 @@ BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs)
     StepWave(scene, dt, anim);
 
     anim.body |= StepItemMotions(scene, nowMs, dt, snap);
-    anim.body |= PruneLeavingItems(scene, dt, snap);
+    anim.body |= PruneLeavingItems(scene, dt, snap, rebuildLastApps);
     anim.body |= StepStatusRing(statusMotion_, scene.status, nowMs, dt);
 
     constexpr double kImeFadeMs = 180;
@@ -527,6 +551,8 @@ BarAnimation BarPainter::Animate(const BarScene& scene, double nowMs)
     frame_.waveWidth = wave_.Width();
     frame_.waveHeight = wave_.Height(scene.magnifyLift);
     anim.glass |= StepRipple(scene, nowMs);
+    lastSceneGen_ = sceneGen;
+    lastAnimActive_ = anim.glass || anim.body;
     return anim;
 }
 
@@ -580,6 +606,44 @@ bool BarPainter::AnimateSlide(const BarScene& scene, double nowMs)
     }
     frame_.slideY = slide_ * std::max(0.f, scene.windowH - scene.bar.top);
     return moving;
+}
+
+// Sample just the occupied plates. A bright clock or a dark wallpaper gap must not
+// decide the ink of the other controls on its own. Readback is already on the CPU.
+bool BarPainter::StatusInk(const BarScene& scene, const Readback& backdrop, const Settings& settings, bool previous)
+{
+    const EdgeFrame frame = BarFrameFor(scene);
+    const bool automatic = settings.textColor == L"auto" && !backdrop.luma.empty();
+    float total = 0, width = 0;
+    auto sample = [&](const std::wstring& key, const D2D1_RECT_F& plate) {
+        if (!automatic || plate.right <= plate.left)
+            return;
+        const auto r = frame.ToArea(plate);
+        const float x = float(backdrop.origin.x), y = float(backdrop.origin.y);
+        const float lum = GlassLuma(settings, backdrop.RegionLuma(r.left + x, r.top + y, r.right + x, r.bottom + y), MaterialSurface::Taskbar);
+        const float weight = plate.right - plate.left;
+        total += weight * lum;
+        width += weight;
+        motion_[key].backingTarget = lum;
+    };
+    sample(L"#clock", scene.clock);
+    for (const auto& entry : scene.extras)
+        sample(entry.key, entry.plate);
+    const bool dark = total > width * kDarkInkAbove ? true : total < width * kLightInkBelow ? false : previous;
+    auto balance = [&](const std::wstring& key, const D2D1_RECT_F& plate) {
+        auto& m = motion_[key];
+        auto& target = m.backingTarget;
+        const float amount = !automatic || plate.right <= plate.left ? 0.f :
+                             dark                                    ? std::max(0.f, kLightInkBelow - target) :
+                                                                       std::min(0.f, kDarkInkAbove - target);
+        // Quantize slight backdrop noise so the cached content layer can settle.
+        target = std::round(std::clamp(amount, -0.4f, 0.4f) * 20.f) / 20.f;
+        lastAnimActive_ |= m.backing != target; // Wake the idle layer even if only the backdrop changed.
+    };
+    balance(L"#clock", scene.clock);
+    for (const auto& entry : scene.extras)
+        balance(entry.key, entry.plate);
+    return dark;
 }
 
 bool BarPainter::UpdateDotInk(const BarScene& scene, const Readback& backdrop, const Settings& settings, double nowMs)
@@ -700,11 +764,8 @@ void BarPainter::DrawContent(ID2D1DeviceContext2* d2d, const BarScene& scene, In
     d2d->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // premultiplied target: no ClearType
 
     usedBitmaps_.clear();
-    for (const auto& it : scene.extras) { // the right group follows the clock's ink, the others the apps'
-        bool right = it.key == L"#notify" || it.key == L"#tray" || it.key == L"#status" || it.key == L"#ime" || it.key == L"#desktop" || it.key == L"#music" ||
-                     it.key == L"#stacks";
-        DrawItem(d2d, scene, it, brush.get(), right ? inkFor(darkText) : ink, right ? BarWashColor(darkText) : wash);
-    }
+    for (const auto& it : scene.extras)
+        DrawItem(d2d, scene, it, brush.get(), inkFor(darkText), BarWashColor(darkText));
     for (const auto& [key, m] : motion_)
         if (m.leaving)
             DrawItem(d2d, scene, m.ghost, brush.get(), ink, wash);
@@ -735,6 +796,7 @@ void BarPainter::DrawContent(ID2D1DeviceContext2* d2d, const BarScene& scene, In
         const D2D1_RECT_F clock = frame.ToArea(scene.clock);
         const D2D1_POINT_2F clockShift = BarVectorToArea(frame, shift, 0);
         d2d->SetTransform(D2D1::Matrix3x2F::Translation(clockShift.x, clockShift.y));
+        DrawStatusBacking(d2d, brush.get(), clock, scene.plateRadius, m.backing);
         if (m.hover > 0.001f) {
             D2D1_COLOR_F c = BarWashColor(darkText);
             c.a *= motion::EaseOut(m.hover);
@@ -784,6 +846,10 @@ void BarPainter::DrawItem(ID2D1DeviceContext2* d2d, const BarScene& scene, const
     const D2D1_POINT_2F plateAnchor = frame.ToArea(D2D1::Point2F(bx, plate.bottom));
     const D2D1_POINT_2F plateShift = BarVectorToArea(frame, cx - bx, 0);
 
+    if (m.backing != 0) {
+        d2d->SetTransform(D2D1::Matrix3x2F::Scale(grow, grow, plateAnchor) * D2D1::Matrix3x2F::Translation(plateShift.x, plateShift.y));
+        DrawStatusBacking(d2d, brush, plateArea, scene.plateRadius, m.backing * m.appear);
+    }
     DrawItemPlates(d2d, scene, brush, wash, plateArea, plateAnchor, plateShift, grow, magnifying, hover, lift, m.alert, m.appear, m.alertSince, lastMs_);
 
     const float k = grow * (magnifying ? 1.f : 1 + 0.06f * hover) * (1 + 0.08f * lift) * (1 - 0.08f * m.press) * (0.85f + 0.15f * m.appear) *
@@ -876,7 +942,7 @@ void BarPainter::DrawStatus(ID2D1DeviceContext2* d2d, const SystemStatus& st, D2
     auto connection = [&](float size, float alpha) {
         if (alpha > 0.003f)
             DrawConnectionSymbol(d2d, Format(size * 0.62f, DWRITE_FONT_WEIGHT_NORMAL, IconFontFamily()), brush, st, cx, cy, size * 0.62f, FadeColor(ink, alpha),
-                                 D2D1::RectF(cx - size, cy - size / 2, cx + size, cy + size / 2));
+                                 D2D1::RectF(cx - size, cy - size / 2, cx + size, cy + size / 2), &wifiGlyphs_);
     };
 
     const bool ring = st.battery || st.audio || sm.brightMix > 0.003f;
@@ -889,7 +955,7 @@ void BarPainter::DrawStatus(ID2D1DeviceContext2* d2d, const SystemStatus& st, D2
     if (!factory)
         return;
     statusGeo_.SyncFactory(factory.get());
-    ID2D1StrokeStyle* round = RoundStroke(d2d);
+    ID2D1StrokeStyle* round = RoundStroke(d2d, &roundStroke_);
     constexpr float kGap = 64, kStart = 90 + kGap / 2, kSweep = 360 - kGap;
     const float rad = h * 0.44f, stroke = std::max(1.5f, h * 0.07f);
     const float shown = std::min(1.f, sm.volumeMix + sm.brightMix);
@@ -998,7 +1064,7 @@ void BarPainter::DrawStatusIcons(ID2D1DeviceContext2* d2d, const SystemStatus& s
     if (!factory)
         return;
     statusGeo_.SyncFactory(factory.get());
-    ID2D1StrokeStyle* round = RoundStroke(d2d);
+    ID2D1StrokeStyle* round = RoundStroke(d2d, &roundStroke_);
     const float stroke = std::max(1.f, h * 0.075f);
     const int slots = 1 + int(st.audio) + int(st.battery);
     int slot = 0;
@@ -1008,7 +1074,7 @@ void BarPainter::DrawStatusIcons(ID2D1DeviceContext2* d2d, const SystemStatus& s
     };
     const D2D1_POINT_2F net = centre();
     DrawConnectionSymbol(d2d, Format(h * 0.62f, DWRITE_FONT_WEIGHT_NORMAL, IconFontFamily()), brush, st, net.x, net.y, h * 0.46f, ink,
-                         D2D1::RectF(net.x - h, net.y - h / 2, net.x + h, net.y + h / 2));
+                         D2D1::RectF(net.x - h, net.y - h / 2, net.x + h, net.y + h / 2), &wifiGlyphs_);
     if (st.audio) {
         const D2D1_POINT_2F p = centre();
         DrawStatusSpeakerIcon(d2d, factory.get(), round, brush, ink, p.x - 0.3f * h, p.y, h, stroke, st);

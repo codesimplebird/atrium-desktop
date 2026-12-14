@@ -39,6 +39,7 @@
 #include "ui/glass_menu.h"
 #include "ui/menu_bar.h"
 #include "ui/ime_bubble.h"
+#include "ui/moonrise.h"
 #include "ui/notifications.h"
 #include "ui/popup_theme.h"
 #include "ui/stage_host.h"
@@ -48,8 +49,6 @@
 #include "win32_path.h"
 
 #include <shellscalingapi.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
 
 #include <algorithm>
 #include <optional>
@@ -73,8 +72,7 @@ void ApplyImeSettings(const Settings& s)
         g_app.imeWatcher.reset();
         g_app.imeWatch.Reset();
         ForBars([](Bar& bar) { bar.SetIme(L""); });
-        if (g_app.menuBar)
-            g_app.menuBar->SetIme(L"");
+        ForMenuBars([](MenuBar& bar) { bar.SetIme(L""); });
         if (g_app.ime)
             g_app.ime->Cancel(); // a bubble already on screen goes with the setting, not when its life ends
     }
@@ -84,12 +82,68 @@ void ApplyImeSettings(const Settings& s)
         const std::wstring glyph = ImeGlyph(g_app.imeWatch.State());
         ForBars([&](Bar& bar) { bar.SetIme(glyph); });
     }
-    if (g_app.menuBar) {
-        if (!menuBarIme)
-            g_app.menuBar->SetIme(L"");
-        else if (!g_app.imeWatch.State().Empty())
-            g_app.menuBar->SetIme(ImeGlyph(g_app.imeWatch.State()));
+    if (!menuBarIme) {
+        ForMenuBars([](MenuBar& bar) { bar.SetIme(L""); });
+    } else if (!g_app.imeWatch.State().Empty()) {
+        const std::wstring glyph = ImeGlyph(g_app.imeWatch.State());
+        ForMenuBars([&](MenuBar& bar) { bar.SetIme(glyph); });
     }
+}
+
+// Moonrise follows the bubble's rule: the setting takes effect at once, and
+// a live buoy is retuned by the next host rebuild.
+void ApplyMoonriseSettings(const Settings& s)
+{
+    g_app.moonriseOn = s.moonrise;
+    if (!g_app.moonrise)
+        return;
+    if (!s.moonrise) {
+        g_app.moonrise->CancelAll();
+        return;
+    }
+    MoonConfig config;
+    config.buoy.noAutoFall = s.moonNoAutoFall;
+    config.buoy.maxFps = 60;
+    if (s.moonQuality == L"best") {
+        config.sea.samples = 72;
+        config.sea.specularDensity = 72;
+        config.buoy.breakthroughParticles = 24;
+        config.buoy.breakthroughBubbles = 10;
+    } else if (s.moonQuality == L"none") {
+        config.buoy.maxFps = 30;
+        config.sea.samples = 16;
+        config.sea.specularDensity = 0;
+        config.sea.contours = 0;
+        config.sea.rainbowStrength = 0;
+        config.buoy.breakthroughParticles = 0;
+        config.buoy.breakthroughBubbles = 0;
+        config.buoy.particleGlowEnabled = false;
+    }
+    config.clickThrough = s.moonClickThrough;
+    config.followDock = s.moonEdge != L"bottom";
+    g_app.moonrise->SetConfig(config);
+}
+
+bool ForegroundGameInFront(HMONITOR monitor)
+{
+    if (!g_app.userSettings.moonriseGameHide)
+        return false;
+    if (g_app.gamePause.paused)
+        return true;
+    const HWND foreground = GetForegroundWindow();
+    return GameInFront(monitor) || (foreground && IsGameWindow(foreground));
+}
+
+void AnnounceMoonrise(Bar& bar, const std::wstring& key)
+{
+    if (!g_app.moonrise || !g_app.moonriseOn || !g_app.userSettings.bar || !bar.Visible() || bar.ShownOnScreen())
+        return;
+    if (ForegroundGameInFront(bar.Monitor())) {
+        Log(L"moonrise: quiet over a game");
+        return;
+    }
+    Log(L"moonrise: %s on the hidden bar", key.c_str());
+    g_app.moonrise->Announce(bar, key);
 }
 
 void ApplyNotificationSources(const Settings& s, bool badgesChanged)
@@ -148,17 +202,37 @@ void ApplyDesktopIcons(const Settings& s, const std::vector<DisplayInfo>& displa
     g_app.desktopIcons->Set(std::move(blocked));
 }
 
+std::wstring ResolveDisplayId(const std::vector<DisplayInfo>& displays, const std::wstring& savedId)
+{
+    const HMONITOR mon = ResolveDisplay(displays, savedId);
+    if (auto it = std::ranges::find(displays, mon, &DisplayInfo::monitor); it != displays.end())
+        return it->id;
+    return displays.empty() ? savedId : displays.front().id;
+}
+
+std::vector<WidgetDisplay> BuildWidgetDisplays(const Settings& s, const std::vector<DisplayInfo>& displays)
+{
+    const HMONITOR fixed = s.dockDisplayMode == L"fixed" ? ResolveDisplay(displays, s.dockDisplay) : nullptr;
+    const BarEdge edge = ParseBarEdge(s.barEdge);
+    std::vector<WidgetDisplay> out;
+    out.reserve(displays.size());
+    for (const DisplayInfo& d : displays) {
+        const bool hasBar = s.bar && (s.dockDisplayMode != L"primary" || d.primary) && (!fixed || d.monitor == fixed);
+        out.push_back({d.id, d.monitor, d.bounds, d.work, d.primary, g_app.stage ? g_app.stage->StageSideOnMonitor(d.monitor) : 0,
+                       hasBar ? std::optional<BarEdge>(edge) : std::nullopt, 0.f});
+    }
+    return out;
+}
+
 void ApplyDesktopAndSystemSettings(const Settings& s)
 {
-    const auto displays = ConnectedDisplays();
-    const HMONITOR desktop = ResolveDisplay(displays, s.desktopDisplay);
-    g_app.widgets->SetMonitor(desktop);
-    g_app.widgets->SetOnRight(s.widgetsOnRight);
+    const auto& displays = CachedDisplays();
     SetUserGames(s.stageExcluded);
     Settings stageSettings = s;
     stageSettings.stageManager = g_app.userSettings.stageManager;
     g_app.stage->ApplySettings(stageSettings, displays, g_app.gamePause.paused);
-    g_app.widgets->SetStageSide(g_app.stage->StageSideOnMonitor(desktop));
+    g_app.widgets->SetDisplays(BuildWidgetDisplays(s, displays), ResolveDisplayId(displays, s.desktopDisplay), s.widgetDisplayMode == L"all");
+    g_app.widgets->SetOnRight(s.widgetsOnRight);
     const GenieTiming gt = GenieTimingForSpeed(s.genieSpeed);
     g_app.genie->SetTiming(gt.flightMs, gt.dissolveMs);
     g_app.genie->SetEnabled(s.genieMinimize && s.bar);
@@ -217,12 +291,6 @@ Messenger ItemMessenger(const TaskItem& t, const PinnedApp& pin, std::wstring& e
     return Messenger::None;
 }
 
-void ToggleIme()
-{
-    if (g_app.imeWatcher)
-        g_app.imeWatcher->Toggle();
-}
-
 namespace {
 
 // The entries of the input method's layout list, above the ids of the layouts themselves.
@@ -259,163 +327,6 @@ void ShowLayoutMenu(RECT anchor)
     });
 }
 
-// A click on an entry while its panel is open closes it; the press that closed it must not open it again.
-template<class Panel, class OpenFn> void TogglePanel(Panel& panel, OpenFn open)
-{
-    if (panel.Visible()) {
-        panel.Close();
-        return;
-    }
-    if (GetTickCount64() - panel.LastClosed() < 400)
-        return;
-    open();
-    g_app.notes->PanelsChanged();
-}
-
-// What Stage Manager's list keeps for an app (stage_excluded.h): its program's file name, else its
-// package's prefix (the AUMID's family, up to its '_'), else its AUMID.
-std::wstring StageEntryFor(const CatalogApp& app)
-{
-    if (const std::wstring target = LowerAppKey(app.target); target.ends_with(L".exe"))
-        return target.substr(target.find_last_of(L"\\/") + 1);
-    std::wstring aumid = LowerAppKey(app.aumid);
-    if (const size_t under = aumid.find(L'_'); under != std::wstring::npos && aumid.find(L'!') != std::wstring::npos)
-        return aumid.substr(0, under + 1);
-    return aumid;
-}
-
-std::wstring_view StripTaskKeyPid(std::wstring_view key)
-{
-    const size_t pos = key.rfind(L"#pid:");
-    if (pos == std::wstring_view::npos || pos + 5 >= key.size())
-        return key;
-    for (size_t i = pos + 5; i < key.size(); ++i)
-        if (key[i] < L'0' || key[i] > L'9')
-            return key;
-    return key.substr(0, pos);
-}
-
-DWORD ParseTaskKeyPid(std::wstring_view key)
-{
-    const size_t pos = key.rfind(L"#pid:");
-    if (pos == std::wstring_view::npos || pos + 5 >= key.size())
-        return 0;
-    DWORD pid = 0;
-    for (size_t i = pos + 5; i < key.size(); ++i) {
-        if (key[i] < L'0' || key[i] > L'9')
-            return 0;
-        pid = pid * 10 + DWORD(key[i] - L'0');
-    }
-    return pid;
-}
-
-std::wstring FileNameFolded(std::wstring_view path)
-{
-    const size_t slash = path.find_last_of(L"\\/");
-    return FoldCase(std::wstring(slash == std::wstring_view::npos ? path : path.substr(slash + 1)));
-}
-
-bool SameInstallFolderMatch(std::wstring_view x, std::wstring_view y)
-{
-    if (x.empty() || y.empty() || FoldCase(std::wstring(x)) != FoldCase(std::wstring(y)))
-        return false;
-    const std::wstring leaf = FileNameFolded(x);
-    if (leaf.empty() || leaf == L"program files" || leaf == L"program files (x86)" || leaf == L"windows" || leaf == L"users" || leaf == L"local" ||
-        leaf == L"roaming")
-        return false;
-    return x.find_first_of(L"\\/") != std::wstring_view::npos;
-}
-
-bool SameInstallTreeExe(std::wstring_view a, std::wstring_view b)
-{
-    if (a.find_first_of(L"\\/") == std::wstring_view::npos || b.find_first_of(L"\\/") == std::wstring_view::npos)
-        return false;
-    const std::wstring nameA = FileNameFolded(a), nameB = FileNameFolded(b);
-    if (nameA.empty() || nameA != nameB)
-        return false;
-    auto parentDir = [](std::wstring_view p) {
-        const size_t s = p.find_last_of(L"\\/");
-        return s == std::wstring_view::npos ? std::wstring_view{} : p.substr(0, s);
-    };
-    const std::wstring_view dirA = parentDir(a), dirB = parentDir(b);
-    const std::wstring_view gpA = parentDir(dirA), gpB = parentDir(dirB);
-    return SameInstallFolderMatch(dirA, gpB) || SameInstallFolderMatch(gpA, dirB) || SameInstallFolderMatch(gpA, gpB);
-}
-
-bool KeptAppExeMatches(const TrayIcon& icon, const std::wstring& exe)
-{
-    if (exe.empty())
-        return false;
-    if (tray_detail::IconMatchesTrustedExe(icon, exe))
-        return true;
-    return icon.trustedIdentity && !icon.exe.empty() && SameInstallTreeExe(icon.exe, exe);
-}
-
-// A kept app of the menu bar: to its windows as the bar's icon would (TaskModel's key for it), else started.
-void OpenKeptApp(const PinnedApp& app)
-{
-    const std::wstring key = detail::ResolveTaskPin(app).key;
-    const std::wstring_view baseKey = StripTaskKeyPid(key);
-    for (const TaskItem& t : g_app.tasks->Snapshot())
-        if ((t.key == key || StripTaskKeyPid(t.key) == baseKey) && !t.windows.empty()) {
-            g_app.tasks->Activate(t.key);
-            return;
-        }
-    LaunchRequest req;
-    if (!app.path.empty()) {
-        req.target = app.path;
-        req.parameters = app.args;
-        req.kind = LowerAppKey(app.path).ends_with(L".lnk") ? LaunchTargetKind::Shortcut : LaunchTargetKind::Executable;
-    } else {
-        req.target = app.aumid;
-        req.kind = LaunchTargetKind::AppUserModelId;
-    }
-    req.preferExplorerShell = !req.target.empty() && (req.kind != LaunchTargetKind::AppUserModelId || req.parameters.empty());
-    ShellLaunchAsync(std::move(req));
-}
-
-// A kept app as the tray knows its icons: its program, else its package's family (the AUMID's part before '!').
-std::pair<std::wstring, std::wstring> KeptAppIdentity(const PinnedApp& app)
-{
-    std::wstring family = FoldCase(app.aumid.substr(0, app.aumid.find(L'!')));
-    if (family.find(L'_') == std::wstring::npos)
-        family.clear(); // not a package's
-    return {FoldCase(detail::ResolveTaskPin(app).exe), std::move(family)};
-}
-
-std::vector<std::shared_ptr<const TrayIcon>> KeptAppTrayIcons(const std::wstring& exe, const std::wstring& family)
-{
-    std::vector<std::shared_ptr<const TrayIcon>> out;
-    if (!g_app.tray || (exe.empty() && family.empty()))
-        return out;
-    for (const TrayIcon& icon : g_app.tray->Icons()) {
-        const bool mine = KeptAppExeMatches(icon, exe) || (!family.empty() && icon.packageFamily == family);
-        if (mine)
-            out.push_back(std::make_shared<const TrayIcon>(icon));
-    }
-    return out;
-}
-
-// Its tray icon, as the tray would open it (TrayModel::OpenExisting): one waiting for attention first.
-std::shared_ptr<const TrayIcon> KeptAppTrayIcon(const std::wstring& exe, const std::wstring& family)
-{
-    const auto icons = KeptAppTrayIcons(exe, family);
-    std::shared_ptr<const TrayIcon> chosen;
-    for (const auto& icon : icons)
-        if (!chosen || (!chosen->flashing && icon->flashing))
-            chosen = icon;
-    return chosen;
-}
-
-std::string Utf8(const std::wstring& w)
-{
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(size_t(std::max(n, 0)), '\0');
-    if (n > 0)
-        WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-
 void CALLBACK GameProcessExited(PVOID context, BOOLEAN)
 {
     if (auto* host = static_cast<HWND>(context))
@@ -446,22 +357,18 @@ void WatchGameProcess(std::uint32_t pid)
         g_app.gameWatchPid = pid;
         g_app.gameProcess = h;
     }
-    if (!ShouldAttemptGameWaitRegister(g_app.gameWatchPoll, g_app.gameWatchPid, g_app.gameProcess != nullptr, g_app.gameWait != nullptr, pid, now))
-        return;
-    if (!RegisterWaitForSingleObject(&g_app.gameWait, g_app.gameProcess, GameProcessExited, g_app.host, INFINITE, WT_EXECUTEONLYONCE)) {
-        g_app.gameWatchPoll.waitFailedPid = pid;
-        g_app.gameWatchPoll.lastWaitRetryAt = now;
-        Log(L"game-pause: RegisterWaitForSingleObject failed for pid %lu (err=%lu); retaining handle for polling", static_cast<unsigned long>(pid),
-            GetLastError());
-        return;
-    }
-    g_app.gameWatchPoll.waitFailedPid = 0;
-    g_app.gameWatchPoll.lastWaitRetryAt = 0;
+    if (!g_app.gameWait && !RegisterWaitForSingleObject(&g_app.gameWait, g_app.gameProcess, GameProcessExited, g_app.host, INFINITE, WT_EXECUTEONLYONCE))
+        Log(L"game-pause: RegisterWaitForSingleObject failed for pid %lu (err=%lu); polling on timer", static_cast<unsigned long>(pid), GetLastError());
 }
 
-std::vector<HWND> CollectTrackedWindows()
+std::vector<HWND> CollectTrackedWindows(const std::vector<TaskItem>* allTasks = nullptr)
 {
     std::vector<HWND> windows;
+    if (allTasks) {
+        for (const TaskItem& item : *allTasks)
+            windows.insert(windows.end(), item.windows.begin(), item.windows.end());
+        return windows;
+    }
     if (!g_app.tasks)
         return windows;
     for (const TaskItem& item : g_app.tasks->Snapshot(true))
@@ -469,7 +376,7 @@ std::vector<HWND> CollectTrackedWindows()
     return windows;
 }
 
-GamePauseStep StepAndWatchGamePause(bool manualResume, bool fromTimer)
+GamePauseStep StepAndWatchGamePause(bool manualResume, bool fromTimer, const std::vector<TaskItem>* allTasks = nullptr)
 {
     const bool enabled = g_app.userSettings.pauseDuringGames;
     const ULONGLONG now = GetTickCount64();
@@ -484,7 +391,7 @@ GamePauseStep StepAndWatchGamePause(bool manualResume, bool fromTimer)
         }
     }
     const bool skipScan = g_app.gamePause.paused && !manualResume && watchedAlive;
-    const std::uint32_t detectedPid = (enabled && !skipScan) ? FindRunningGamePid(CollectTrackedWindows()) : 0;
+    const std::uint32_t detectedPid = (enabled && !skipScan) ? FindRunningGamePid(CollectTrackedWindows(allTasks)) : 0;
     const GamePauseStep step = StepGamePause(g_app.gamePause, enabled, detectedPid, watchedAlive, manualResume);
     if (step.watchProcess)
         WatchGameProcess(step.watchPid);
@@ -496,6 +403,8 @@ GamePauseStep StepAndWatchGamePause(bool manualResume, bool fromTimer)
 void PrepareForGamePauseTransition()
 {
     CloseBarPopups();
+    if (g_app.moonrise)
+        g_app.moonrise->CancelAll();
     if (g_app.notes)
         g_app.notes->DismissPopup();
     if (g_app.winKey)
@@ -530,15 +439,45 @@ void FinishGamePauseResume()
         PostMessageW(g_app.host, WM_UPDATE_READY, 0, 0);
 }
 
-void ApplyEffectiveSettings(const Settings& s, bool refreshDisplays)
+bool RemoteForSession(const Settings& s)
 {
+    const bool enabled = s.remoteAuto && !s.remoteVisible && s.trayHost;
+    const bool present = enabled && g_app.tray && std::ranges::any_of(g_app.tray->Icons(), [](const TrayIcon& icon) {
+                             return !icon.hostKey.empty() && icon.trustedIdentity && RustDeskSessionTip(icon.exe, icon.tip);
+                         });
+    const bool previous = g_app.rustDesk.active;
+    const bool automatic = g_app.rustDesk.Update(enabled, present, GetTickCount64());
+    if (previous != automatic)
+        Log(L"core: RustDesk indicator %s", automatic ? L"on" : L"off");
+    return s.remoteVisible || automatic || (s.remoteAuto && g_app.uu.active);
+}
+
+void ApplyEffectiveSettings(Settings s, bool refreshDisplays)
+{
+    const bool pollUu = s.remoteAuto && !s.remoteVisible;
+    if (pollUu != g_app.pollUu) {
+        if (pollUu) {
+            g_app.pollUu = SetTimer(g_app.host, kUuTimer, 1000, nullptr) != 0;
+            if (g_app.pollUu)
+                g_app.uu.Update(UuWindows::Present(), GetTickCount64());
+            else
+                Log(L"core: UU detection timer unavailable");
+        } else {
+            KillTimer(g_app.host, kUuTimer);
+            g_app.pollUu = false;
+            if (g_app.uu.active)
+                Log(L"core: UU indicator off (disabled)");
+            g_app.uu = {};
+        }
+    }
+    s.remoteVisible = RemoteForSession(s); // never save a transient connection as a manual override
     if (SetLanguage(s.language)) {
         if (g_app.widgets)
             g_app.widgets->ReloadLanguage();
-        if (g_app.menuBar)
-            g_app.menuBar->ReloadLanguage();
+        ForMenuBars([](MenuBar& bar) { bar.ReloadLanguage(); });
     }
     ApplyImeSettings(s);
+    ApplyMoonriseSettings(s);
     const bool badgesChanged = g_app.displaySettings.barBadges != s.barBadges;
     g_app.desktopDisplay = s.desktopDisplay;
     g_app.displaySettings = s;
@@ -550,28 +489,13 @@ void ApplyEffectiveSettings(const Settings& s, bool refreshDisplays)
     g_app.start->SetBarHeight(float(s.height)), g_app.start->SetShowTray(s.startTray), g_app.start->SetShowStatus(s.startStatus);
     g_app.start->SetHideLabels(s.startHideLabels);
     g_app.start->SetCentered(s.startCentered), g_app.start->SetPreferredSize(s.startSize), g_app.start->SetPreferredIcon(s.startIcon);
-    g_app.notes->SetRadius(radius), g_app.notes->SetOptions(s.notifyTimeout, s.notifyHideBody, s.notifyPlacement, s.notifyFullscreen, s.notifyAlways);
+    g_app.notes->SetRadius(radius),
+        g_app.notes->SetOptions(s.notifyTimeout, s.notifyHideBody, s.notifyPlacement, s.notifyFullscreen, s.notifyAlways, s.notifyShowIcon);
     ApplyNotificationSources(s, badgesChanged);
     g_app.tasks->SetPins(s.pins.value_or(std::vector<PinnedApp>{}));
     g_app.tasks->SetShowRunning(s.showRunning);
     ApplyDesktopAndSystemSettings(s);
     SyncDisplayBars(s, refreshDisplays);
-    if (g_app.menuBar) {
-        WeatherLocationOverride weatherLoc;
-        weatherLoc.manual = s.widgetLocationMode == L"manual";
-        weatherLoc.country = s.widgetLocationCountry;
-        weatherLoc.region = s.widgetLocationRegion;
-        weatherLoc.city = s.widgetLocationCity;
-        double lat = 0, lon = 0;
-        if (ParseWeatherCoords(s.widgetLocationCoords, lat, lon)) {
-            weatherLoc.lat = lat;
-            weatherLoc.lon = lon;
-        }
-        g_app.menuBar->SetWeatherLocation(weatherLoc);
-        if (refreshDisplays)
-            g_app.menuBar->RefreshDisplays();
-        g_app.menuBar->Apply(s.menuBar, ParseMenuBarStyle(s.menuBarStyle), s.menuBarItems, s.menuBarApps);
-    }
     if (g_app.barOn != s.bar) {
         g_app.barOn = s.bar;
         if (!s.bar)
@@ -584,6 +508,40 @@ void ApplyEffectiveSettings(const Settings& s, bool refreshDisplays)
 }
 
 } // namespace
+
+const std::vector<DisplayInfo>& CachedDisplays(bool refresh)
+{
+    if (refresh || g_app.cachedDisplays.empty())
+        g_app.cachedDisplays = ConnectedDisplays();
+    return g_app.cachedDisplays;
+}
+
+void InvalidateCachedDisplays() { g_app.cachedDisplays.clear(); }
+
+std::wstring_view StripTaskKeyPid(std::wstring_view key)
+{
+    const size_t pos = key.rfind(L"#pid:");
+    if (pos == std::wstring_view::npos || pos + 5 >= key.size())
+        return key;
+    for (size_t i = pos + 5; i < key.size(); ++i)
+        if (key[i] < L'0' || key[i] > L'9')
+            return key;
+    return key.substr(0, pos);
+}
+
+DWORD ParseTaskKeyPid(std::wstring_view key)
+{
+    const size_t pos = key.rfind(L"#pid:");
+    if (pos == std::wstring_view::npos || pos + 5 >= key.size())
+        return 0;
+    DWORD pid = 0;
+    for (size_t i = pos + 5; i < key.size(); ++i) {
+        if (key[i] < L'0' || key[i] > L'9')
+            return 0;
+        pid = pid * 10 + DWORD(key[i] - L'0');
+    }
+    return pid;
+}
 
 void ClearGamePauseWatch()
 {
@@ -601,7 +559,7 @@ void ClearGamePauseWatch()
 
 bool AnyDisplayGameInFront()
 {
-    return std::ranges::any_of(ConnectedDisplays(), [](const DisplayInfo& d) { return d.monitor && GameInFront(d.monitor); });
+    return std::ranges::any_of(CachedDisplays(), [](const DisplayInfo& d) { return d.monitor && GameInFront(d.monitor); });
 }
 
 void SyncDesktopBackdropPause()
@@ -612,7 +570,7 @@ void SyncDesktopBackdropPause()
     ForBars([paused](Bar& bar) { bar.SetDesktopBackdropPaused(paused); });
 }
 
-void SyncGamePause(bool manualResume, bool fromTimer)
+void SyncGamePause(bool manualResume, bool fromTimer, const std::vector<TaskItem>* allTasks)
 {
     if (!g_app.displaysReady || g_app.gamePauseUpdating)
         return;
@@ -621,7 +579,7 @@ void SyncGamePause(bool manualResume, bool fromTimer)
         g_app.gamePause.gamePid == 0)
         return;
 
-    const GamePauseStep step = StepAndWatchGamePause(manualResume, fromTimer);
+    const GamePauseStep step = StepAndWatchGamePause(manualResume, fromTimer, allTasks);
     if (step.action == GamePauseAction::None)
         return;
 
@@ -642,32 +600,39 @@ void SyncGamePause(bool manualResume, bool fromTimer)
 
 void ResumeFromGamePause() { SyncGamePause(true); }
 
+void SyncRemoteCompatibility()
+{
+    if (!g_app.displaysReady || (!g_app.userSettings.remoteAuto || g_app.userSettings.remoteVisible) || g_app.gamePauseUpdating || g_app.gamePause.paused)
+        return;
+    const bool remote = RemoteForSession(g_app.userSettings);
+    if (remote == RemoteVisible())
+        return;
+    g_app.displaySettings.remoteVisible = remote;
+    SetRemoteVisible(remote);
+    RefreshCaptureExclusion();
+    ForBars([](Bar& bar) { bar.Apply(g_app.displaySettings); });
+    Log(L"core: automatic compatibility %s (RustDesk=%d UU=%d)", remote ? L"on" : L"off", g_app.rustDesk.active, g_app.uu.active);
+}
+
 void ApplyShellSettings(const Settings& s)
 {
     const bool wantTrayHost = s.trayHost && g_app.shellReady;
     const bool wantHideTaskbar = s.bar && s.hideTaskbar && g_app.shellReady;
     const ShellTrayHostOrder trayOrder = PlanShellTrayHostOrder(wantTrayHost);
-    const bool hadActiveOrUnconfirmedHost = g_app.tray && (g_app.tray->Hosting() || !g_app.tray->HostingSynced(false));
-    TrayStopHandoffDecision handoff{};
-    if (trayOrder.stopBeforeChrome) {
+    // Atrium's own icon goes back to Explorer's tray once Atrium stops hosting it. A host that missed the
+    // stop steps back by itself when Explorer's taskbar comes first; the status timer sends the stop again.
+    const bool handOver = trayOrder.stopBeforeChrome && g_app.tray && g_app.tray->Hosting();
+    if (trayOrder.stopBeforeChrome)
         ApplyTrayHostSetting(g_app.tray.get(), false);
-        const bool traySyncedOff = !g_app.tray || g_app.tray->HostingSynced(false);
-        handoff = EvaluateTrayStopHandoff(g_app.trayStopHandoff, wantTrayHost, wantHideTaskbar, traySyncedOff, hadActiveOrUnconfirmedHost, GetTickCount64());
-        if (handoff.justTimedOut)
-            Log(L"tray host: timed out waiting for desktop agent stop; continuing low-frequency retries");
-    } else {
-        EvaluateTrayStopHandoff(g_app.trayStopHandoff, wantTrayHost, wantHideTaskbar, true, false, GetTickCount64());
-    }
     if (g_app.chrome) {
         g_app.chrome->SetTaskbarClear(s.hideTaskbarKeepWindow);
-        if (wantHideTaskbar || handoff.allowShowTaskbar)
-            g_app.chrome->SetTaskbarHidden(wantHideTaskbar);
+        g_app.chrome->SetTaskbarHidden(wantHideTaskbar);
         const bool hideBanners = s.bar && s.hideBanners && (s.notifyListener || s.notifyQQ) && g_app.listener && g_app.listener->AccessAllowed();
         g_app.chrome->SetBannersHidden(hideBanners);
         if ((s.bar && (s.hideTaskbar || hideBanners)) || s.trayHost)
             EnsureGuard(g_app.guard);
     }
-    if (g_app.host && handoff.refreshTrayIcon)
+    if (g_app.host && handOver)
         AddTrayIcon();
     if (trayOrder.startAfterChrome)
         ApplyTrayHostSetting(g_app.tray.get(), true);
@@ -725,6 +690,11 @@ void ConfigureBar(Bar& bar)
     };
     bar.iconProvider = [](const std::wstring& key, int px) { return g_app.tasks->Icon(key, px); };
     bar.onActivate = [&bar](const std::wstring& key) { g_app.tasks->Activate(key, bar.TaskMonitor()); };
+    bar.onAttentionRise = [&bar](const std::wstring& key) { AnnounceMoonrise(bar, key); };
+    bar.onShown = [&bar] {
+        if (g_app.moonrise)
+            g_app.moonrise->CancelFor(bar);
+    };
     bar.onLaunch = [](const std::wstring& key) { g_app.tasks->Launch(key); };
     bar.audioTargets = [](const std::wstring& key) { return g_app.tasks->AudioTargets(key); };
     bar.onAppAudioChanged = [] {
@@ -765,6 +735,12 @@ void ConfigureBar(Bar& bar)
     bar.onPreviewClose = [&bar] {
         if (g_app.activeBar == &bar)
             g_app.preview->Close();
+    };
+    bar.onBlankPress = [&bar] {
+        if (g_app.activeBar == &bar && (BarPopupOpen() || g_app.notes->CenterVisible() || g_app.menu->Visible())) {
+            CloseBarPopups();
+            g_app.notes->PanelsChanged();
+        }
     };
     bar.previewOpen = [&bar] { return g_app.activeBar == &bar && g_app.preview->Visible(); };
     bar.onMonitorChanged = [&bar] {
@@ -888,26 +864,32 @@ int BadgeCountForAppItem(const TaskItem& item, const PinnedApp& pin)
     return ba != BadgeApp::None ? g_app.appBadges.Count(ba) : 0;
 }
 
-// The bar's items, lit for attention also where an app's tray icon flashes (QQ and WeChat flash
-// theirs for a new message while they sit in the tray, with no window to flash).
-std::vector<TaskItem> BarItems()
+namespace {
+
+std::vector<TaskItem> SelectBaseBarItems(const std::vector<TaskItem>* allTasks, bool badgesOn)
 {
-    std::vector<TaskItem> items = g_app.tasks->Snapshot();
-    const bool badgesOn = g_app.displaySettings.barBadges;
+    std::vector<TaskItem> items;
+    if (allTasks) {
+        if (g_app.displaySettings.showRunning) {
+            items = *allTasks;
+        } else {
+            for (const TaskItem& t : *allTasks)
+                if (t.pinned)
+                    items.push_back(t);
+        }
+    } else {
+        items = g_app.tasks->Snapshot();
+    }
     if (!badgesOn) {
         for (TaskItem& t : items)
             t.badge = 0;
     }
-    const std::vector<FlashingTrayIcon> flashing = g_app.tray ? g_app.tray->FlashingIcons() : std::vector<FlashingTrayIcon>{};
-    const bool wechatLive = badgesOn && g_app.wechat && g_app.wechat->Reading();
-    const int wechatUnread = wechatLive ? g_app.wechat->Unread() : 0;
-    const bool anyMessengerBadges =
-        badgesOn &&
-        (wechatUnread > 0 || std::ranges::any_of(std::array{Messenger::WeChat, Messenger::QQ, Messenger::Feishu, Messenger::WeCom, Messenger::DingTalk},
-                                                 [](Messenger m) { return g_app.messengerBadges.Count(m) > 0; }));
-    const bool anyAppBadges = badgesOn && g_app.appBadges.Any();
-    if (flashing.empty() && !anyMessengerBadges && !anyAppBadges)
-        return items;
+    return items;
+}
+
+void ApplyAllBarBadges(std::vector<TaskItem>& items, const std::vector<FlashingTrayIcon>& flashing, bool badgesOn, bool wechatLive, int wechatUnread,
+                       bool anyAppBadges)
+{
     std::map<Messenger, std::vector<DWORD>> messengerPids;
     std::map<Messenger, size_t> unclaimedOwner;
     struct Meta {
@@ -943,12 +925,33 @@ std::vector<TaskItem> BarItems()
         ApplyBarItemStatus(items[i], m, itemMeta[i].exe, itemMeta[i].pids, flashing, badgesOn, wechatLive, wechatUnread,
                            pidsIt != messengerPids.end() ? pidsIt->second : kNoPids, claimUnclaimed);
     }
+}
+
+} // namespace
+
+// The bar's items, lit for attention also where an app's tray icon flashes (QQ and WeChat flash
+// theirs for a new message while they sit in the tray, with no window to flash).
+std::vector<TaskItem> BarItems(const std::vector<TaskItem>* allTasks)
+{
+    const bool badgesOn = g_app.displaySettings.barBadges;
+    std::vector<TaskItem> items = SelectBaseBarItems(allTasks, badgesOn);
+    const std::vector<FlashingTrayIcon> flashing = g_app.tray ? g_app.tray->FlashingIcons() : std::vector<FlashingTrayIcon>{};
+    const bool wechatLive = badgesOn && g_app.wechat && g_app.wechat->Reading();
+    const int wechatUnread = wechatLive ? g_app.wechat->Unread() : 0;
+    const bool anyMessengerBadges =
+        badgesOn &&
+        (wechatUnread > 0 || std::ranges::any_of(std::array{Messenger::WeChat, Messenger::QQ, Messenger::Feishu, Messenger::WeCom, Messenger::DingTalk},
+                                                 [](Messenger m) { return g_app.messengerBadges.Count(m) > 0; }));
+    const bool anyAppBadges = badgesOn && g_app.appBadges.Any();
+    if (flashing.empty() && !anyMessengerBadges && !anyAppBadges)
+        return items;
+    ApplyAllBarBadges(items, flashing, badgesOn, wechatLive, wechatUnread, anyAppBadges);
     return items;
 }
 
 void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
 {
-    const auto displays = ConnectedDisplays();
+    const auto& displays = CachedDisplays(refresh);
     // Keep existing renderers when changing appearance; only retire disconnected or unused bars.
     const bool all = settings.bar && settings.dockDisplayMode == L"all";
     std::vector<std::unique_ptr<Bar>> retired;
@@ -989,9 +992,10 @@ void SyncDisplayBars(const Settings& settings, bool refresh, bool workAreaOnly)
         bar.SetItems(items);
         bar.SetVisible(settings.bar);
     });
+    if (!workAreaOnly)
+        SyncMenuBars(settings, refresh);
     SyncDesktopBackdropPause();
     const BarEdge edge = ParseBarEdge(settings.barEdge);
-    g_app.widgets->SetBarEdge(edge);
     g_app.stage->SetBarEdge(edge);
     g_app.notes->PanelsChanged();
     SyncDesktopDropBars();
@@ -1012,117 +1016,12 @@ void SyncDesktopDropBars()
 
 void UpdateDesktopMonitor(bool notify)
 {
-    const auto displays = ConnectedDisplays();
-    const HMONITOR desktop = ResolveDisplay(displays, g_app.desktopDisplay);
-    g_app.widgets->SetMonitor(desktop, true);
+    const auto& displays = CachedDisplays();
     g_app.stage->SyncDisplays(displays, true);
-    g_app.widgets->SetStageSide(g_app.stage->StageSideOnMonitor(desktop));
+    g_app.widgets->SetDisplays(BuildWidgetDisplays(g_app.displaySettings, displays), ResolveDisplayId(displays, g_app.desktopDisplay),
+                               g_app.displaySettings.widgetDisplayMode == L"all", true);
     if (notify)
         g_app.notes->PanelsChanged();
-}
-
-void PickAppsForSettings(uint64_t id, PickPurpose purpose)
-{
-    namespace json = winrt::Windows::Data::Json;
-    const wchar_t* title = purpose == PickPurpose::Stage ? Tr(L"Choose apps Stage Manager leaves alone") :
-                           purpose == PickPurpose::Dock  ? Tr(L"Choose apps for the taskbar") :
-                                                           Tr(L"Choose apps for the menu bar");
-    g_app.extras->PickApps(title, {}, [id](const std::optional<std::vector<CatalogApp>>& picked) {
-        json::JsonObject r;
-        r.SetNamedValue(L"op", json::JsonValue::CreateStringValue(picked ? L"ok" : L"cancelled"));
-        json::JsonArray apps;
-        for (const CatalogApp& app : picked.value_or(std::vector<CatalogApp>{})) {
-            const PinnedApp pin = AppCatalog::PinFor(app);
-            json::JsonObject a;
-            a.SetNamedValue(L"name", json::JsonValue::CreateStringValue(pin.name));
-            a.SetNamedValue(L"path", json::JsonValue::CreateStringValue(pin.path));
-            a.SetNamedValue(L"args", json::JsonValue::CreateStringValue(pin.args));
-            a.SetNamedValue(L"aumid", json::JsonValue::CreateStringValue(pin.aumid));
-            a.SetNamedValue(L"exe", json::JsonValue::CreateStringValue(app.target));
-            a.SetNamedValue(L"stageEntry", json::JsonValue::CreateStringValue(StageEntryFor(app)));
-            apps.Append(a);
-        }
-        r.SetNamedValue(L"apps", apps);
-        if (g_app.server)
-            g_app.server->FinishPick(id, Utf8(std::wstring(r.Stringify())));
-    });
-}
-
-// The menu bar (ui/menu_bar.h) wired to the host: Atrium opens the settings, and the entries open the
-// same panels as the bar's, below it.
-void InitializeMenuBar(HINSTANCE instance)
-{
-    g_app.menuBar = std::make_unique<MenuBar>(instance);
-    MenuBar& bar = *g_app.menuBar;
-    auto control = [](ControlCenter::Panel panel) {
-        return [panel](RECT anchor, RECT strip) { TogglePanel(*g_app.control, [&] { g_app.control->Open(anchor, strip, panel); }); };
-    };
-    bar.onControl = control(ControlCenter::Panel::All);
-    bar.onWifi = control(ControlCenter::Panel::Wifi);
-    bar.onBluetooth = control(ControlCenter::Panel::Bluetooth);
-    bar.onClock = [](RECT anchor, RECT strip) { TogglePanel(*g_app.calendar, [&] { g_app.calendar->Open(anchor, strip); }); };
-    // The bar's tray and now-playing entries: the same panel and card, below the menu bar.
-    bar.onTray = [](RECT anchor, RECT strip) {
-        if (g_app.trayPanel)
-            TogglePanel(*g_app.trayPanel, [&] { g_app.trayPanel->Open(anchor, strip, GetForegroundWindow()); });
-    };
-    bar.onNowPlaying = [](RECT anchor, RECT strip) {
-        if (g_app.extras)
-            g_app.extras->ToggleNowPlaying(anchor, strip);
-    };
-    if (g_app.extras)
-        g_app.extras->SetMenuMusic(
-            [](const std::shared_ptr<MusicFeed>& feed, bool shown, const std::wstring& tip) {
-                if (g_app.menuBar)
-                    g_app.menuBar->SetMusic(feed, shown, tip);
-            },
-            [] {
-                if (g_app.menuBar)
-                    g_app.menuBar->WakeMusic();
-            });
-    bar.onAtrium = [] { OpenSettings(); }; // as macOS's apple menu opens the system's settings
-    bar.onApp = OpenKeptApp;
-    bar.appIdentity = KeptAppIdentity;
-    bar.trayIconFor = KeptAppTrayIcon;
-    bar.trayIconsFor = KeptAppTrayIcons;
-    bar.trayAttention = [](const TrayIcon& icon) { return g_app.trayPanel && g_app.trayPanel->HasAttention(icon); };
-    bar.onTrayClick = [](const TrayIcon& icon, RECT cell, bool right) {
-        if (g_app.trayPanel)
-            g_app.trayPanel->ActivateIcon(icon, cell, right);
-    };
-    bar.onTrayHover = [](const TrayIcon* icon, RECT cell) {
-        if (g_app.tray)
-            g_app.tray->Hover(icon, cell);
-    };
-    bar.onSettings = [] { // Windows' Settings
-        LaunchRequest req;
-        req.target = L"ms-settings:";
-        req.kind = LaunchTargetKind::Uri;
-        ShellLaunchAsync(std::move(req));
-    };
-    // The weather's own page (the centre's glass), which opens Windows' Weather (MSN Weather) at its foot.
-    bar.onWeather = [](RECT anchor, RECT strip) {
-        g_app.control->SetWeather(g_app.menuBar->CurrentWeather());
-        TogglePanel(*g_app.control, [&] { g_app.control->Open(anchor, strip, ControlCenter::Panel::Weather); });
-    };
-    bar.onWeatherChanged = [](const Weather& weather) { g_app.control->SetWeather(weather); };
-    bar.onSpotlight = [] {
-        if (g_app.extras)
-            g_app.extras->ToggleSpotlight();
-    };
-    bar.onFiles = [] { // File Explorer, a new window
-        LaunchRequest req;
-        req.target = L"explorer.exe";
-        req.kind = LaunchTargetKind::Executable;
-        ShellLaunchAsync(std::move(req));
-    };
-    bar.onIme = ToggleIme;
-    bar.keepShown = [] {
-        return g_app.control->Visible() || g_app.calendar->Visible() ||
-               (g_app.trayPanel && (g_app.trayPanel->Visible() || g_app.trayPanel->MenuSessionActive())) || g_app.menu->Visible() ||
-               (g_app.extras && g_app.extras->AnyPopupVisible());
-    };
-    bar.SetStatus(g_app.lastStatus);
 }
 
 } // namespace atrium

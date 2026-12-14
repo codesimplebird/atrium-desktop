@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,16 @@ struct GenieParamsCb {
 static_assert(sizeof(GenieParamsCb) == 80);
 
 bool IsDeviceRemovedHr(HRESULT hr) { return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG; }
+
+bool HasValidImageBytes(const IconImage& image)
+{
+    if (image.Empty() || image.width <= 0 || image.height <= 0)
+        return false;
+    const size_t rowBytes = static_cast<size_t>(image.width) * 4;
+    if (static_cast<size_t>(image.height) > (std::numeric_limits<size_t>::max)() / rowBytes)
+        return false;
+    return image.ByteSize() >= rowBytes * static_cast<size_t>(image.height);
+}
 
 } // namespace
 
@@ -262,11 +273,11 @@ bool GenieRenderer::EnsureSurface(HWND overlayHwnd, int width, int height, bool&
 
 ID3D11ShaderResourceView* GenieRenderer::LookupOrUploadTexture(uint64_t pictureId, const IconImage& image)
 {
-    if (pictureId != 0) {
-        if (const auto it = textures_.find(pictureId); it != textures_.end())
-            return it->second.srv.get();
-    }
-    if (image.Empty() || image.width <= 0 || image.height <= 0)
+    if (pictureId == 0)
+        return nullptr;
+    if (const auto it = textures_.find(pictureId); it != textures_.end())
+        return it->second.srv.get();
+    if (!HasValidImageBytes(image))
         return nullptr;
 
     auto* dev = gpu_.device.get();
@@ -305,8 +316,7 @@ ID3D11ShaderResourceView* GenieRenderer::LookupOrUploadTexture(uint64_t pictureI
             return nullptr;
     }
     auto* srv = entry.srv.get();
-    if (pictureId != 0)
-        textures_.emplace(pictureId, std::move(entry));
+    textures_.emplace(pictureId, std::move(entry));
     return srv;
 }
 
@@ -360,7 +370,11 @@ GenieRenderer::RenderResult GenieRenderer::RenderPrime(const GenieSceneSnapshot&
     idleSinceMs_ = 0.0;
     const int width = static_cast<int>(scene.overlayBounds.right - scene.overlayBounds.left);
     const int height = static_cast<int>(scene.overlayBounds.bottom - scene.overlayBounds.top);
-    if (scene.seq == presentedSeq_ || !scene.overlayHwnd || !IsWindow(scene.overlayHwnd) || width <= 0 || height <= 0)
+    if (!scene.overlayHwnd || !IsWindow(scene.overlayHwnd)) {
+        ReleaseSurfaceResources();
+        return {RenderStatus::Ok, false};
+    }
+    if (scene.seq == presentedSeq_ || width <= 0 || height <= 0)
         return {RenderStatus::Ok, false};
     if (!EnsurePipeline())
         return {IsDeviceRemoved(S_OK) ? RenderStatus::DeviceLost : RenderStatus::Ok, false};
@@ -434,8 +448,8 @@ bool GenieRenderer::DrawFlight(const GenieFlightDraw& f, const GenieFlightEval& 
     in.direction = f.direction;
     in.inferDirection = f.inferDirection;
 
-    const GenieMeshOutput mesh = BuildGenieMesh(in);
-    if (mesh.degenerate || mesh.vertices.empty() || mesh.indices.empty())
+    thread_local std::vector<GenieVertex> vertices;
+    if (!FillGenieVertices(in, vertices))
         return true;
 
     ID3D11ShaderResourceView* srv = LookupOrUploadTexture(f.pictureId, *f.image);
@@ -443,7 +457,7 @@ bool GenieRenderer::DrawFlight(const GenieFlightDraw& f, const GenieFlightEval& 
         deviceLost = IsDeviceRemoved(S_OK);
         return !deviceLost;
     }
-    if (!EnsureIndexBuffer(in.cols, in.rows) || !EnsureVertexBuffer(mesh.vertices.size())) {
+    if (!EnsureIndexBuffer(in.cols, in.rows) || !EnsureVertexBuffer(vertices.size())) {
         deviceLost = IsDeviceRemoved(S_OK);
         return false;
     }
@@ -455,7 +469,7 @@ bool GenieRenderer::DrawFlight(const GenieFlightDraw& f, const GenieFlightEval& 
         deviceLost = IsDeviceRemoved(mapHr);
         return !deviceLost;
     }
-    std::memcpy(mapped.pData, mesh.vertices.data(), mesh.vertices.size() * sizeof(GenieVertex));
+    std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(GenieVertex));
     ctx->Unmap(vb_.get(), 0);
 
     GenieParamsCb params{};
@@ -470,7 +484,7 @@ bool GenieRenderer::DrawFlight(const GenieFlightDraw& f, const GenieFlightEval& 
     ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
     ctx->IASetIndexBuffer(ib_.get(), DXGI_FORMAT_R16_UINT, 0);
     ctx->PSSetShaderResources(0, 1, &srv);
-    ctx->DrawIndexed(static_cast<UINT>(mesh.indices.size()), 0, 0);
+    ctx->DrawIndexed(ibIndexCount_, 0, 0);
     drewFlight = true;
     return true;
 }

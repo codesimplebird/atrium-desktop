@@ -67,7 +67,7 @@ public sealed partial class MainWindow
     {
         int id = ++_stageResize;
         await Task.Delay(120);
-        if (id == _stageResize && _page == 5) ShowStagePreview(false);
+        if (!_session.Closed && id == _stageResize && _page == 5) ShowStagePreview(false);
     }
 
     private static string StageArtPath(string name) => System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Stage", name + ".png");
@@ -104,8 +104,10 @@ public sealed partial class MainWindow
             // Auto-hidden: out of the edge first, as the pointer would bring it.
             StageReveal(true, true);
             await Task.Delay(420);
+            if (_session.Closed || _stageStrip.Count == 0) return;
             StagePick(_stageStrip[0], false);
             await Task.Delay(1400);
+            if (_session.Closed) return;
             StageHideSoon();
             return;
         }
@@ -139,7 +141,9 @@ public sealed partial class MainWindow
         if (_stageArtLoading is not { IsCompleted: true })
         {
             // The first time, a moment before the pictures are decoded.
-            LoadStageArt().ContinueWith(_ => DispatcherQueue.TryEnqueue(() => { if (_page == 5) ShowStagePreview(animate); }), TaskScheduler.Default);
+            LoadStageArt().ContinueWith(
+                _ => DispatcherQueue.TryEnqueue(() => { if (!_session.Closed && _page == 5) ShowStagePreview(animate); }),
+                TaskScheduler.Default);
             return;
         }
         _stageBuilt = true;
@@ -283,7 +287,7 @@ public sealed partial class MainWindow
         int id = ++_stageHideId;
         _stageHidePending = true;
         await Task.Delay(350);
-        if (id != _stageHideId || !_stageOut || !CurrentSettings.StageAutoHide) return;
+        if (_session.Closed || id != _stageHideId || !_stageOut || !CurrentSettings.StageAutoHide) return;
         _stageHidePending = false;
         StageReveal(false, true);
     }

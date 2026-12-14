@@ -6,6 +6,7 @@
 #include "volume_store.h"
 
 #include <gtest/gtest.h>
+#include <sddl.h>
 
 #include <filesystem>
 #include <string>
@@ -423,8 +424,104 @@ TEST(IndexProtocolTest, ReadsVersionInfoFromBuiltIndexerExecutable)
             break;
         }
     }
-    if (!foundExe.empty())
-        EXPECT_EQ(ReadIndexerBuildFromExecutable(foundExe), kIndexerBuild) << foundExe;
+    ASSERT_FALSE(foundExe.empty()) << "AtriumIndexer.exe not found in sibling build directories";
+    EXPECT_EQ(ReadIndexerBuildFromExecutable(foundExe), kIndexerBuild) << foundExe;
+}
+
+TEST(IndexProtocolTest, BuildIndexerPipeSddlEnforcesExactDaclAndMediumIntegritySacl)
+{
+    const std::wstring sddl = BuildIndexerPipeSddl();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr));
+    ASSERT_NE(sd, nullptr);
+    struct SdGuard {
+        PSECURITY_DESCRIPTOR ptr = nullptr;
+        explicit SdGuard(PSECURITY_DESCRIPTOR p) noexcept : ptr(p) {}
+        SdGuard(const SdGuard&) = delete;
+        SdGuard& operator=(const SdGuard&) = delete;
+        ~SdGuard()
+        {
+            if (ptr != nullptr)
+                LocalFree(ptr);
+        }
+    } sdGuard{sd};
+
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    ASSERT_TRUE(GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted));
+    ASSERT_TRUE(daclPresent);
+    ASSERT_NE(dacl, nullptr);
+
+    auto makeWellKnownSid = [](WELL_KNOWN_SID_TYPE type) {
+        std::vector<uint8_t> buf(SECURITY_MAX_SID_SIZE);
+        DWORD sz = static_cast<DWORD>(buf.size());
+        EXPECT_TRUE(CreateWellKnownSid(type, nullptr, buf.data(), &sz));
+        buf.resize(sz);
+        return buf;
+    };
+    const auto sidSystem = makeWellKnownSid(WinLocalSystemSid);
+    const auto sidAdmins = makeWellKnownSid(WinBuiltinAdministratorsSid);
+    const auto sidInteractive = makeWellKnownSid(WinInteractiveSid);
+    const auto sidAuthUsers = makeWellKnownSid(WinAuthenticatedUserSid);
+    const auto sidWorld = makeWellKnownSid(WinWorldSid);
+
+    bool seenSystem = false;
+    bool seenAdmins = false;
+    bool seenInteractive = false;
+    bool seenAuthUsers = false;
+
+    for (WORD i = 0; i < dacl->AceCount; ++i) {
+        LPVOID rawAce = nullptr;
+        ASSERT_TRUE(GetAce(dacl, i, &rawAce));
+        const auto* hdr = static_cast<const ACE_HEADER*>(rawAce);
+        ASSERT_EQ(hdr->AceType, ACCESS_ALLOWED_ACE_TYPE);
+        const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+        PSID aceSid = const_cast<DWORD*>(&ace->SidStart);
+
+        EXPECT_FALSE(EqualSid(aceSid, const_cast<uint8_t*>(sidWorld.data())));
+        if (EqualSid(aceSid, const_cast<uint8_t*>(sidSystem.data()))) {
+            seenSystem = true;
+            EXPECT_EQ(ace->Mask, static_cast<ACCESS_MASK>(GENERIC_ALL));
+        } else if (EqualSid(aceSid, const_cast<uint8_t*>(sidAdmins.data()))) {
+            seenAdmins = true;
+            EXPECT_EQ(ace->Mask, static_cast<ACCESS_MASK>(GENERIC_ALL));
+        } else if (EqualSid(aceSid, const_cast<uint8_t*>(sidInteractive.data()))) {
+            seenInteractive = true;
+            EXPECT_EQ(ace->Mask, kIndexerPipeClientAccess);
+            EXPECT_EQ(ace->Mask & FILE_CREATE_PIPE_INSTANCE, 0u);
+            EXPECT_EQ(ace->Mask & (WRITE_DAC | WRITE_OWNER | GENERIC_ALL), 0u);
+        } else if (EqualSid(aceSid, const_cast<uint8_t*>(sidAuthUsers.data()))) {
+            seenAuthUsers = true;
+            EXPECT_EQ(ace->Mask, kIndexerPipeClientAccess);
+            EXPECT_EQ(ace->Mask & FILE_CREATE_PIPE_INSTANCE, 0u);
+            EXPECT_EQ(ace->Mask & (WRITE_DAC | WRITE_OWNER | GENERIC_ALL), 0u);
+        } else {
+            ADD_FAILURE() << "Unexpected SID in pipe DACL";
+        }
+    }
+    EXPECT_TRUE(seenSystem);
+    EXPECT_TRUE(seenAdmins);
+    EXPECT_TRUE(seenInteractive);
+    EXPECT_TRUE(seenAuthUsers);
+
+    BOOL saclPresent = FALSE;
+    BOOL saclDefaulted = FALSE;
+    PACL sacl = nullptr;
+    ASSERT_TRUE(GetSecurityDescriptorSacl(sd, &saclPresent, &sacl, &saclDefaulted));
+    ASSERT_TRUE(saclPresent);
+    ASSERT_NE(sacl, nullptr);
+    ASSERT_EQ(sacl->AceCount, 1);
+    LPVOID saclAce = nullptr;
+    ASSERT_TRUE(GetAce(sacl, 0, &saclAce));
+    const auto* mlAce = static_cast<const SYSTEM_MANDATORY_LABEL_ACE*>(saclAce);
+    EXPECT_EQ(mlAce->Header.AceType, SYSTEM_MANDATORY_LABEL_ACE_TYPE);
+    EXPECT_EQ(mlAce->Mask, static_cast<ACCESS_MASK>(SYSTEM_MANDATORY_LABEL_NO_WRITE_UP));
+    SID_IDENTIFIER_AUTHORITY mlAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    PSID mediumSid = nullptr;
+    ASSERT_TRUE(AllocateAndInitializeSid(&mlAuth, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &mediumSid));
+    EXPECT_TRUE(EqualSid(const_cast<DWORD*>(&mlAce->SidStart), mediumSid));
+    FreeSid(mediumSid);
 }
 
 TEST(PipeServerTest, OpenedRequestBoostsSubsequentQueriesAndPersistsPerClientSid)

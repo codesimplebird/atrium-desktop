@@ -28,7 +28,8 @@ struct NoticeAppRouteInput {
 };
 
 bool ShouldOpenSystemNotificationCenter(std::wstring_view source, std::wstring_view appId);
-NoticeAppRoute ChooseNoticeAppRoute(const NoticeAppRouteInput& in);
+bool NoticeMatchesExecutable(std::wstring_view foldedAppId, const std::wstring& exe);
+NoticeAppRoute ChooseNoticeAppRoute(const NoticeAppRouteInput& in, std::wstring_view foldedAppId = {});
 
 struct NoticeActionEnv {
     TrayModel* tray = nullptr;
@@ -37,6 +38,7 @@ struct NoticeActionEnv {
     void (*openSettings)(const wchar_t* page) = nullptr;
 };
 bool RunNoticeAction(const NoticeActionEnv& env, const Notice& n);
+IconImage ResolveNoticeIcon(const NoticeActionEnv& env, const Notice& n);
 bool IsMessengerMainWindow(HWND h, Messenger m);
 bool HasOtherMessengerMainPid(Messenger m, DWORD pid, const TrayModel* tray = nullptr, const TaskModel* tasks = nullptr, const WeChatSource* wechat = nullptr);
 bool WithdrawForegroundMessenger(MessengerAlerts& alerts, Notifications* notes, MessengerBadgeTracker* badges = nullptr, WeChatSource* wechat = nullptr,

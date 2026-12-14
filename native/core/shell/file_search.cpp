@@ -30,6 +30,7 @@ namespace {
 constexpr DWORD kPipeConnectTimeoutMs = 2500;
 constexpr DWORD kPipeQueryTimeoutMs = 5000;
 constexpr DWORD kServiceProbeIntervalMs = 3000;
+constexpr std::array<DWORD, 4> kMonitorBackoffMs = {3000, 15000, 30000, 60000};
 constexpr DWORD kServiceInstallWaitMs = 60000;
 
 struct ScopedWinHandle {
@@ -224,6 +225,8 @@ struct FileSearch::Impl {
     std::mutex lifecycleMutex;
     bool started = false;
     ScopedWinHandle stopEvent;
+    ScopedWinHandle monitorWakeEvent;
+    std::atomic<bool> monitorResetBackoff{false};
 
     // Service pipe state (guarded by pipeMutex).
     std::mutex pipeMutex;
@@ -261,6 +264,7 @@ struct FileSearch::Impl {
     std::vector<std::wstring> pendingOpened;
     uint32_t completedId = 0;
     std::vector<Result> completedResults;
+    uint64_t completedTotalMatches = 0;
     bool completedTaken = true;
 
     // Local in-memory frecency table used when running in UserFolders fallback mode.
@@ -278,6 +282,14 @@ struct FileSearch::Impl {
           effectiveBundledIndexerPath(options.bundledIndexerExePath.empty() ? DefaultBundledIndexerPath() : options.bundledIndexerExePath),
           userProfileDir(CurrentUserProfileDir())
     {
+    }
+
+    void WakeMonitor(bool resetBackoff = true)
+    {
+        if (resetBackoff)
+            monitorResetBackoff.store(true, std::memory_order_release);
+        if (monitorWakeEvent.Valid())
+            SetEvent(monitorWakeEvent.handle);
     }
 
     void ResetPipeLocked()
@@ -343,30 +355,34 @@ struct FileSearch::Impl {
 
     bool ProbeServiceLocked(atrium::index::StatusReplyMsg& replyOut)
     {
-        if (!EnsureConnectedWithHelloLocked())
-            return false;
+        const bool hadExistingPipe = servicePipe.Valid();
+        for (int attempt = 0; attempt < (hadExistingPipe ? 2 : 1); ++attempt) {
+            if (!EnsureConnectedWithHelloLocked())
+                return false;
 
-        std::vector<uint8_t> req;
-        std::vector<uint8_t> rep;
-        if (!atrium::index::EncodeStatusRequest(req))
-            return false;
+            std::vector<uint8_t> req;
+            std::vector<uint8_t> rep;
+            if (!atrium::index::EncodeStatusRequest(req))
+                return false;
 
-        OVERLAPPED ov{};
-        ov.hEvent = pipeIoEvent.handle;
-        if (atrium::index::SendPipeMessage(servicePipe.handle, ov, stopEvent.handle, kPipeConnectTimeoutMs, req) &&
-            atrium::index::ReceivePipeMessage(servicePipe.handle, ov, stopEvent.handle, kPipeConnectTimeoutMs, rep) &&
-            atrium::index::DecodeStatusReply(rep.data(), rep.size(), replyOut)) {
-            serverProtocol = replyOut.protocolVersion;
-            return true;
+            OVERLAPPED ov{};
+            ov.hEvent = pipeIoEvent.handle;
+            if (atrium::index::SendPipeMessage(servicePipe.handle, ov, stopEvent.handle, kPipeConnectTimeoutMs, req) &&
+                atrium::index::ReceivePipeMessage(servicePipe.handle, ov, stopEvent.handle, kPipeConnectTimeoutMs, rep) &&
+                atrium::index::DecodeStatusReply(rep.data(), rep.size(), replyOut)) {
+                serverProtocol = replyOut.protocolVersion;
+                return true;
+            }
+
+            ResetPipeLocked();
         }
-
-        ResetPipeLocked();
         return false;
     }
 
-    bool QueryService(const PendingQuery& req, std::vector<Result>& out)
+    bool QueryService(const PendingQuery& req, std::vector<Result>& out, uint64_t& totalMatchesOut)
     {
         out.clear();
+        totalMatchesOut = 0;
         std::lock_guard lock(pipeMutex);
         if (!pipeIoEvent.Valid())
             pipeIoEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -401,9 +417,11 @@ struct FileSearch::Impl {
                     r.modified = UnpackFileTime(item.lastWrite);
                     out.push_back(std::move(r));
                 }
+                totalMatchesOut = std::max<uint64_t>(reply.totalMatches, out.size());
                 return true;
             }
             ResetPipeLocked();
+            WakeMonitor();
         }
         return false;
     }
@@ -422,13 +440,16 @@ struct FileSearch::Impl {
             return;
         OVERLAPPED ov{};
         ov.hEvent = pipeIoEvent.handle;
-        if (!atrium::index::SendPipeMessage(servicePipe.handle, ov, stopEvent.handle, kPipeConnectTimeoutMs, openedBytes))
+        if (!atrium::index::SendPipeMessage(servicePipe.handle, ov, stopEvent.handle, kPipeConnectTimeoutMs, openedBytes)) {
             ResetPipeLocked();
+            WakeMonitor();
+        }
     }
 
-    void QueryFallback(const PendingQuery& req, std::vector<Result>& out) const
+    void QueryFallback(const PendingQuery& req, std::vector<Result>& out, uint64_t& totalMatchesOut) const
     {
         out.clear();
+        totalMatchesOut = 0;
         const atrium::index::ParsedQuery parsed = atrium::index::ParseQuery(req.text);
         if (parsed.empty)
             return;
@@ -458,6 +479,7 @@ struct FileSearch::Impl {
             return;
 
         const atrium::index::SearchResult sr = atrium::index::ExecuteQuery(stores, parsed, ctx);
+        totalMatchesOut = std::max<uint64_t>(sr.totalMatches, sr.items.size());
         out.reserve(sr.items.size());
         for (const atrium::index::SearchHit& hit : sr.items) {
             Result r;
@@ -578,6 +600,7 @@ struct FileSearch::Impl {
 
     void RunMonitorLoop()
     {
+        size_t idleStreak = 0;
         while (WaitForSingleObject(stopEvent.handle, 0) == WAIT_TIMEOUT) {
             atrium::index::StatusReplyMsg svcStatus{};
             bool connected = false;
@@ -586,13 +609,15 @@ struct FileSearch::Impl {
                 connected = ProbeServiceLocked(svcStatus);
             }
 
+            bool activeIndexing = false;
             if (connected) {
                 const uint32_t localBuild = ReadBundledIndexerBuild();
+                activeIndexing = (svcStatus.state == atrium::index::IndexerState::Indexing);
                 {
                     std::lock_guard lock(statusMutex);
                     status.serviceInstalled = true;
                     status.serviceRunning = true;
-                    status.indexing = (svcStatus.state == atrium::index::IndexerState::Indexing);
+                    status.indexing = activeIndexing;
                     status.files = svcStatus.files;
                     status.source = Source::Service;
                     status.serviceBuild = svcStatus.serviceBuild;
@@ -614,8 +639,20 @@ struct FileSearch::Impl {
                 UpdateFallbackStatus();
             }
 
-            if (WaitForSingleObject(stopEvent.handle, kServiceProbeIntervalMs) != WAIT_TIMEOUT)
+            if (activeIndexing || monitorResetBackoff.exchange(false, std::memory_order_acq_rel))
+                idleStreak = 0;
+
+            const DWORD waitMs = activeIndexing ? kServiceProbeIntervalMs : kMonitorBackoffMs[std::min(idleStreak, kMonitorBackoffMs.size() - 1)];
+            if (!activeIndexing && idleStreak + 1 < kMonitorBackoffMs.size())
+                ++idleStreak;
+
+            HANDLE handles[2] = {stopEvent.handle, monitorWakeEvent.handle};
+            const DWORD handleCount = monitorWakeEvent.Valid() ? 2u : 1u;
+            const DWORD waited = WaitForMultipleObjects(handleCount, handles, FALSE, waitMs);
+            if (waited == WAIT_OBJECT_0 || waited == WAIT_FAILED)
                 break;
+            if (waited == WAIT_OBJECT_0 + 1)
+                idleStreak = 0;
         }
     }
 
@@ -656,6 +693,7 @@ struct FileSearch::Impl {
                 continue;
 
             std::vector<Result> results;
+            uint64_t totalMatches = 0;
             if (!req.text.empty()) {
                 Source currentSource = Source::None;
                 {
@@ -663,11 +701,11 @@ struct FileSearch::Impl {
                     currentSource = status.source;
                 }
                 if (currentSource == Source::Service) {
-                    if (!QueryService(req, results)) {
-                        QueryFallback(req, results);
+                    if (!QueryService(req, results, totalMatches)) {
+                        QueryFallback(req, results, totalMatches);
                     }
                 } else {
-                    QueryFallback(req, results);
+                    QueryFallback(req, results, totalMatches);
                 }
             }
 
@@ -677,6 +715,7 @@ struct FileSearch::Impl {
                 if (!queryStop && req.id == latestRequestId.load(std::memory_order_acquire)) {
                     completedId = req.id;
                     completedResults = std::move(results);
+                    completedTotalMatches = totalMatches;
                     completedTaken = false;
                     deliver = true;
                 }
@@ -697,8 +736,13 @@ void FileSearch::Start()
     if (impl_->started)
         return;
     impl_->stopEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!impl_->stopEvent.Valid())
+    impl_->monitorWakeEvent.Reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!impl_->stopEvent.Valid() || !impl_->monitorWakeEvent.Valid()) {
+        impl_->stopEvent.Reset();
+        impl_->monitorWakeEvent.Reset();
         return;
+    }
+    impl_->monitorResetBackoff.store(false, std::memory_order_release);
     {
         std::lock_guard qLock(impl_->queryMutex);
         impl_->queryStop = false;
@@ -734,6 +778,7 @@ void FileSearch::Stop()
         impl_->pipeIoEvent.Reset();
     }
     impl_->stopEvent.Reset();
+    impl_->monitorWakeEvent.Reset();
     impl_->started = false;
 }
 
@@ -746,17 +791,21 @@ uint32_t FileSearch::Query(std::wstring text, size_t maxResults, bool sortNewest
         impl_->pendingQuery = PendingQuery{id, std::move(text), maxResults, sortNewestFirst};
         impl_->completedTaken = true;
         impl_->completedResults.clear();
+        impl_->completedTotalMatches = 0;
     }
     impl_->queryCv.notify_one();
+    impl_->WakeMonitor();
     return id;
 }
 
-bool FileSearch::Take(uint32_t requestId, std::vector<Result>& out)
+bool FileSearch::Take(uint32_t requestId, std::vector<Result>& out, uint64_t* totalMatchesOut)
 {
     std::lock_guard lock(impl_->queryMutex);
     if (impl_->completedTaken || impl_->completedId != requestId || impl_->latestRequestId.load(std::memory_order_acquire) != requestId)
         return false;
     out = std::move(impl_->completedResults);
+    if (totalMatchesOut != nullptr)
+        *totalMatchesOut = impl_->completedTotalMatches;
     impl_->completedTaken = true;
     return true;
 }

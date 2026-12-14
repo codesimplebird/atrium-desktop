@@ -24,7 +24,8 @@ public sealed partial class MainWindow
     private Canvas? _npCanvas, _stCanvas, _lpCanvas, _spCanvas;
     private ModuleScene? _npScene, _stScene, _lpScene, _spScene;
     private ToggleTile? _npMenuBarSwitch, _spMenuBarSwitch; // MenuBarToggle
-    private ToggleTile? _launchpadSwitch, _lpHideLabelsSwitch, _npSwitch, _npPausedSwitch, _stSwitch, _spSwitch, _spEnhancedSwitch;
+    private ToggleTile? _spTaskbarSwitch;
+    private ToggleTile? _lpSwitch, _launchpadSwitch, _lpHideLabelsSwitch, _npSwitch, _npPausedSwitch, _stSwitch, _spSwitch, _spEnhancedSwitch;
     private TextBlock? _spEnhancedState;
     private Button? _spEnhancedUpdate;
     private bool _spEnhancedBusy;
@@ -78,8 +79,9 @@ public sealed partial class MainWindow
         _stMain.Children.Add(BuildStacksGroup(isFile: false));
         _stMain.Children.Add(BuildStacksGroup(isFile: true));
         _npMain.Children.Add(BuildPlayers());
-        _launchpadSwitch = Toggle("Show on the taskbar", "Show Launchpad on the taskbar",
-            "An entry next to the start logo opens every app, page by page, in one large window of glass, as on macOS.", (s, on) => s.ShowLaunchpad = on);
+        _lpSwitch = Toggle("Launchpad", "Launchpad",
+            "Opens every app, page by page, in one large window of glass, as on macOS.", (s, on) => s.Launchpad = on);
+        _launchpadSwitch = Toggle("Show on the taskbar", "Show Launchpad on the taskbar", "", (s, on) => s.ShowLaunchpad = on);
         _lpHideLabelsSwitch = Toggle("Hide app names", "Hide app names in Launchpad", "", (s, on) => s.LaunchpadHideLabels = on);
         _lpMaterial = Segments("launchpadmaterial", [("Glass", "bar"), ("Original color", "tint")],
             tag => CurrentSettings.LaunchpadMaterial = tag);
@@ -87,7 +89,7 @@ public sealed partial class MainWindow
             tag => CurrentSettings.LaunchpadLayout = tag);
         _lpShortcut = Segments("launchpadshortcut", [("Alt+`", "alt+backquote"), ("Alt+L", "alt+l"), ("Off", "off")],
             tag => CurrentSettings.LaunchpadShortcut = tag);
-        _lpSide = Side("Launchpad", _launchpadSwitch, _lpHideLabelsSwitch, Row("Keyboard shortcut", _lpShortcut), Row("Display mode", _lpLayout),
+        _lpSide = Side("Launchpad", _lpSwitch, _launchpadSwitch, _lpHideLabelsSwitch, Row("Keyboard shortcut", _lpShortcut), Row("Display mode", _lpLayout),
             Row("Material", _lpMaterial));
         InspectorStack.Children.Add(_npSide);
         InspectorStack.Children.Add(_stSide);
@@ -100,15 +102,15 @@ public sealed partial class MainWindow
         AddNavItem(NowPlayingPage, "", "Now Playing", "12");
         AddNavItem(StacksPage, "", "File Stacks", "10"); // the bar's order: the stack sits left of the tray
         _lpSide.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (_lpSide.Visibility == Visibility.Visible) LoadExtras(); });
-        // The bar's order, left to right: the start menu, Launchpad, the stack, then the tray's side.
-        AddNavItem(LaunchpadPage, "\uF0E2", "Launchpad", "10");
+        // Launchpad and Spotlight live under Modules, after Stage Manager.
+        AddNavItem(LaunchpadPage, "\uF0E2", "Launchpad", "5");
         _spSide.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (_spSide.Visibility == Visibility.Visible) LoadExtras(); });
-        AddNavItem(SpotlightPage, "\uE721", "Spotlight", "17"); // under Launchpad, as on the bar
+        AddNavItem(SpotlightPage, "\uE721", "Spotlight", "17");
     }
 
     private StackPanel BuildSpotlightSide()
     {
-        _spSwitch = Toggle("Show on the taskbar", "Turn on Spotlight",
+        _spSwitch = Toggle("Spotlight", "Spotlight",
             "A field of glass near the top of the screen: type to find apps, Windows' settings and tools, and files.", (s, on) => s.Spotlight = on);
         _spShortcut = Segments("spotlightshortcut", [("Alt+Space", "alt+space"), ("Ctrl+Space", "ctrl+space"), ("Off", "off")],
             tag => CurrentSettings.SpotlightShortcut = tag);
@@ -132,8 +134,9 @@ public sealed partial class MainWindow
         _spEnhancedUpdate = new Button { Content = Loc.T("Update the search service"), Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 6) };
         _spEnhancedUpdate.Click += OnEnhancedSearchUpdate;
         // the menu bar's magnifier is on the menu bar's page
+        _spTaskbarSwitch = Toggle("Show on the taskbar", "Show on the taskbar", "", (s, on) => s.ShowSpotlight = on);
         _spMenuBarSwitch = MenuBarToggle("spotlight");
-        return Side("Spotlight", _spSwitch, _spMenuBarSwitch, Row("Keyboard shortcut", _spShortcut), _spEnhancedSwitch, _spEnhancedUpdate);
+        return Side("Spotlight", _spSwitch, _spTaskbarSwitch, _spMenuBarSwitch, Row("Keyboard shortcut", _spShortcut), _spEnhancedSwitch, _spEnhancedUpdate);
     }
 
     // The switch and its line from the service manager.
@@ -163,16 +166,10 @@ public sealed partial class MainWindow
         _spEnhancedUpdate.IsEnabled = false;
         _spEnhancedState.Text = Loc.T("Updating the search service…");
         string? error;
-        try
-        {
-            error = await EnhancedSearch.SetAsync(true); // --install upgrades in place, keeping the index
-        }
-        catch (Exception ex)
-        {
-            App.LogCrash(ex);
-            error = ex.Message;
-        }
+        try { error = await EnhancedSearch.SetAsync(true); } // --install upgrades in place, keeping the index
+        catch (Exception ex) { error = ex.Message; }
         _spEnhancedBusy = false;
+        if (_session.Closed) return;
         _spEnhancedUpdate.IsEnabled = true;
         ShowEnhancedSearch();
         if (error != null) _spEnhancedState.Text = error;
@@ -186,16 +183,10 @@ public sealed partial class MainWindow
         _spEnhancedSwitch.IsEnabled = false;
         _spEnhancedState.Text = Loc.T(install ? "Installing the search service…" : "Removing the search service…");
         string? error;
-        try
-        {
-            error = await EnhancedSearch.SetAsync(install);
-        }
-        catch (Exception ex)
-        {
-            App.LogCrash(ex);
-            error = ex.Message;
-        }
+        try { error = await EnhancedSearch.SetAsync(install); }
+        catch (Exception ex) { error = ex.Message; }
         _spEnhancedBusy = false;
+        if (_session.Closed) return;
         _spEnhancedSwitch.IsEnabled = true;
         ShowEnhancedSearch();
         if (error != null) _spEnhancedState.Text = error;
@@ -236,7 +227,7 @@ public sealed partial class MainWindow
             Tag = page.ToString(System.Globalization.CultureInfo.InvariantCulture),
             Content = new NavLabel { Glyph = glyph, Text = localized },
         };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, localized);
+        AutomationProperties.SetName(item, localized);
         int index = Nav.Items.IndexOf(Nav.Items.OfType<ListViewItem>().FirstOrDefault(i => i.Tag as string == after));
         Nav.Items.Insert(index < 0 ? Nav.Items.Count : index + 1, item);
     }
@@ -371,8 +362,10 @@ public sealed partial class MainWindow
         _loading = true;
         var s = CurrentSettings;
         _spSwitch?.IsOn = s.Spotlight;
+        _spTaskbarSwitch?.IsOn = s.ShowSpotlight;
         Check(_spShortcut, s.SpotlightShortcut is "ctrl+space" or "off" ? s.SpotlightShortcut : "alt+space");
         ShowEnhancedSearch();
+        _lpSwitch?.IsOn = s.Launchpad;
         _launchpadSwitch?.IsOn = s.ShowLaunchpad;
         _lpHideLabelsSwitch?.IsOn = s.LaunchpadHideLabels;
         Check(_lpLayout, s.LaunchpadLayout == "fullscreen" ? "fullscreen" : "window");
@@ -488,7 +481,7 @@ public sealed partial class MainWindow
         if (!_stackIconCache.TryGetValue(vm.FullPath, out var source))
         {
             var img = await ShellIcons.LoadAsync(vm.FullPath, 96);
-            if (_updatesClosed || _session.Closed ||
+            if (_session.Closed ||
                 (!StackVms(isFile: true).Contains(vm) && !StackVms(isFile: false).Contains(vm)))
             {
                 return;
@@ -554,7 +547,7 @@ public sealed partial class MainWindow
         if (!_stackIconCache.TryGetValue(path, out var source))
         {
             var img = await ShellIcons.LoadAsync(path, 96);
-            if (_updatesClosed || _session.Closed) return;
+            if (_session.Closed) return;
             if (img != null)
             {
                 var bmp = new WriteableBitmap(img.Width, img.Height);
@@ -610,18 +603,17 @@ public sealed partial class MainWindow
 
     private Task PickStackAsync(bool isFile)
     {
-        if (_updatesClosed) return Task.CompletedTask;
         nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         if (isFile)
         {
             string[] picked = NativeFileDialog.PickFiles(hwnd, Loc.T("Files"), App.LogCrash);
-            if (picked.Length > 0 && !_updatesClosed)
+            if (picked.Length > 0 && !_session.Closed)
                 AddStackPaths(picked, isFile: true);
         }
         else
         {
             string? folder = NativeFileDialog.PickFolder(hwnd, App.LogCrash);
-            if (folder != null && !_updatesClosed)
+            if (folder != null && !_session.Closed)
                 AddStackPaths([folder], isFile: false);
         }
         return Task.CompletedTask;

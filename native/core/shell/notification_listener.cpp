@@ -8,6 +8,7 @@
 
 #include <knownfolders.h>
 #include <shlobj.h>
+#include <winsqlite/winsqlite3.h>
 
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -16,10 +17,12 @@
 #include <winrt/Windows.UI.Notifications.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
+#include <cstring>
 #include <cwctype>
 #include <map>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace atrium {
@@ -143,7 +146,6 @@ bool SenderInFront(const SeenToast& toast, const std::vector<ForegroundApp>& rec
 }
 
 struct PollOutcome {
-    bool changed = false;
     bool hasActiveToast = false;
     bool accessLost = false;
     wunm::UserNotificationListenerAccessStatus accessStatus = wunm::UserNotificationListenerAccessStatus::Allowed;
@@ -158,11 +160,10 @@ PollOutcome PollOnce(const wunm::UserNotificationListener& listener, HWND notify
     if (list.Size() == 0) {
         const auto nowAccess = listener.GetAccessStatus();
         if (nowAccess != wunm::UserNotificationListenerAccessStatus::Allowed)
-            return {false, false, true, nowAccess};
+            return {false, true, nowAccess};
     }
     std::map<uint32_t, SeenToast> now;
     const auto clock = winrt::clock::now();
-    bool changed = false;
     for (const auto& un : list) {
         // Reading a toast's text parses its XML; only a toast that is new or recent
         // is hashed here because senders update live toasts in place soon after creation.
@@ -177,7 +178,6 @@ PollOutcome PollOnce(const wunm::UserNotificationListener& listener, HWND notify
         entry = {hash, old != seen.end() && old->second.posted, old != seen.end() ? old->second.app : L"", old != seen.end() ? old->second.appId : L""};
         if (first || (old != seen.end() && old->second.hash == hash))
             continue;
-        changed = true;
         Notice n = ToNotice(un);
         if (n.title.empty() && n.body.empty())
             continue;
@@ -191,13 +191,11 @@ PollOutcome PollOnce(const wunm::UserNotificationListener& listener, HWND notify
         if (posted <= 3 || posted % 50 == 0)
             Log(L"listener: %s toast from %s (%d so far)", old == seen.end() ? L"new" : L"updated", app.c_str(), posted);
     }
-    for (Notice& gone : DiffGoneToasts(seen, now, first, notifyAlways, [&](const SeenToast& t) { return SenderInFront(t, recentForeground); })) {
-        changed = true;
+    for (Notice& gone : DiffGoneToasts(seen, now, first, notifyAlways, [&](const SeenToast& t) { return SenderInFront(t, recentForeground); }))
         PostOwned(notify, msg, 0, std::make_unique<Notice>(std::move(gone)));
-    }
     const bool hasActive = std::ranges::any_of(now, [](const auto& kv) { return kv.second.posted; });
     seen = std::move(now);
-    return {changed, hasActive};
+    return {hasActive};
 }
 
 std::wstring WpnNotificationsDir()
@@ -212,7 +210,7 @@ std::wstring WpnNotificationsDir()
     return dir + L"\\Microsoft\\Windows\\Notifications";
 }
 
-bool BufferHasWpnDbChange(const std::array<BYTE, 4096>& buf, DWORD bytes)
+bool BufferHasWpnDbChange(const std::vector<BYTE>& buf, DWORD bytes)
 {
     if (bytes == 0)
         return false;
@@ -231,6 +229,8 @@ bool BufferHasWpnDbChange(const std::array<BYTE, 4096>& buf, DWORD bytes)
     }
     return false;
 }
+
+enum class WatchEvent { None, DbChanged, Overflow };
 
 class WpnDirWatcher {
 public:
@@ -283,22 +283,26 @@ public:
             ResetEvent(event_);
     }
 
-    WpnWatchConsumeResult ConsumeChanged()
+    WatchEvent ConsumeChanged()
     {
         if (!Active())
-            return {};
+            return WatchEvent::None;
         DWORD bytes = 0;
         if (!GetOverlappedResult(dir_, &ov_, &bytes, FALSE)) {
-            const WpnWatchErrorAction action = ClassifyWpnWatchError(GetLastError());
-            if (action.keepPending)
-                return {};
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_INCOMPLETE)
+                return WatchEvent::None;
             pending_ = false;
-            if (action.close || (action.reissue && !Reissue()))
-                Close();
-            return {.dbChanged = false, .rescanNeeded = action.rescanNeeded};
+            if (err == ERROR_NOTIFY_ENUM_DIR) {
+                if (!Reissue())
+                    Close();
+                return WatchEvent::Overflow;
+            }
+            Close();
+            return WatchEvent::None;
         }
         pending_ = false;
-        const WpnWatchConsumeResult out = ClassifyWpnWatchCompletion(bytes, BufferHasWpnDbChange(buf_, bytes));
+        const WatchEvent out = bytes == 0 ? WatchEvent::Overflow : (BufferHasWpnDbChange(buf_, bytes) ? WatchEvent::DbChanged : WatchEvent::None);
         if (!Reissue())
             Close();
         return out;
@@ -323,7 +327,7 @@ private:
     HANDLE event_ = nullptr;
     HANDLE dir_ = INVALID_HANDLE_VALUE;
     OVERLAPPED ov_{};
-    std::array<BYTE, 4096> buf_{};
+    std::vector<BYTE> buf_ = std::vector<BYTE>(65536);
     bool pending_ = false;
 };
 
@@ -349,6 +353,10 @@ public:
             Log(L"listener: mirroring Windows notifications (watching WPN store)");
         else
             Log(L"listener: mirroring Windows notifications (WPN store watch unavailable, fallback polling)");
+        if (const std::wstring dir = WpnNotificationsDir(); !dir.empty()) {
+            dbPath_ = dir + L"\\wpndatabase.db";
+            shmPath_ = dbPath_ + L"-shm";
+        }
     }
 
     void Run()
@@ -376,13 +384,34 @@ private:
             WaitStep(DWORD(backoffMs - sinceRead));
             return;
         }
+        CheckShmHeader(nowTick);
         const bool dueFallback = first_ || (nowTick - lastPollAt_ >= fallbackMs);
-        const bool dueDir = dirState_.hasPendingDirPoll && nowTick >= dirState_.pendingPollAt;
+        const bool dueDir = pendingPollAt_ != 0 && nowTick >= pendingPollAt_;
         if (dueFallback || dueDir) {
             ExecutePoll(dueDir && !dueFallback);
             return;
         }
-        WaitStep(NextWpnWaitMs(nowTick, watcher_.Active(), dirState_.hasPendingDirPoll, dirState_.pendingPollAt, lastPollAt_, hasActiveToast_));
+        DWORD waitMs = NextWpnWaitMs(nowTick, watcher_.Active(), pendingPollAt_ != 0, pendingPollAt_, lastPollAt_, hasActiveToast_);
+        if (watcher_.Active() && pendingPollAt_ == 0 && !shmPath_.empty()) {
+            const ULONGLONG shmDue = lastShmCheckAt_ + kWpnShmCheckMs;
+            const DWORD shmWait = shmDue > nowTick ? DWORD(std::min<ULONGLONG>(shmDue - nowTick, INFINITE - 1)) : 0;
+            waitMs = std::min(waitMs, shmWait);
+        }
+        WaitStep(waitMs);
+    }
+
+    void CheckShmHeader(ULONGLONG nowTick)
+    {
+        if (!watcher_.Active() || first_ || pendingPollAt_ != 0 || shmPath_.empty())
+            return;
+        if (nowTick - lastShmCheckAt_ < kWpnShmCheckMs)
+            return;
+        lastShmCheckAt_ = nowTick;
+        if (ignoreEcho_ && nowTick < suppressDirUntil_)
+            return;
+        const auto cur = ReadWpnShmStamp(shmPath_);
+        if (cur && (!lastShmStamp_ || *cur != *lastShmStamp_))
+            pendingPollAt_ = WpnChangeDeadline(nowTick, suppressDirUntil_, pendingPollAt_);
     }
 
     void HandleDeniedAccess(ULONGLONG nowTick)
@@ -416,30 +445,61 @@ private:
         seen_.clear();
         recentForeground_.clear();
         hasActiveToast_ = false;
-        dirState_ = {};
+        pendingPollAt_ = 0;
+        lastToastSig_.reset();
+        lastShmStamp_.reset();
         first_ = true;
     }
 
     void ExecutePoll(bool triggeredByDir)
     {
-        const bool wasRescan = dirState_.pendingRescan;
-        dirState_ = {};
+        pendingPollAt_ = 0;
         try {
+            const auto preShm = ReadWpnShmStamp(shmPath_);
+            const auto preSig = ReadWpnToastSignature(dbPath_);
+            if (!first_ && preSig && lastToastSig_ && *preSig == *lastToastSig_) {
+                if (always_.load(std::memory_order_relaxed))
+                    RecordForegroundApp(recentForeground_, GetTickCount64());
+                const ULONGLONG nowTick = GetTickCount64();
+                if (!triggeredByDir && nowTick - lastAccessCheckAt_ >= kWpnIdleFallbackMs) {
+                    lastAccessCheckAt_ = nowTick;
+                    if (const auto nowAccess = listener_.GetAccessStatus(); nowAccess != wunm::UserNotificationListenerAccessStatus::Allowed) {
+                        HandleAccessLost(nowAccess);
+                        return;
+                    }
+                }
+                if (preShm)
+                    lastShmStamp_ = preShm;
+                lastShmCheckAt_ = nowTick;
+                lastPollAt_ = nowTick;
+                failures_ = 0;
+                return;
+            }
             if (const auto nowAccess = listener_.GetAccessStatus(); nowAccess != wunm::UserNotificationListenerAccessStatus::Allowed) {
                 HandleAccessLost(nowAccess);
                 return;
             }
+            const int before = posted_;
             const PollOutcome outcome = PollOnce(listener_, notify_, msg_, seen_, first_, always_.load(std::memory_order_relaxed), recentForeground_, posted_);
             if (outcome.accessLost) {
                 HandleAccessLost(outcome.accessStatus);
                 return;
             }
+            // Leave changes during the read queued. The signature check filters our own writes
+            // without losing a toast that arrived after GetNotificationsAsync took its snapshot.
             first_ = false;
             failures_ = 0;
             hasActiveToast_ = outcome.hasActiveToast;
+            lastToastSig_ = preSig;
+            if (preShm)
+                lastShmStamp_ = preShm;
+            // When the database cannot be read, stop self-triggered reads after one check with no new cards.
+            ignoreEcho_ = !preSig && triggeredByDir && posted_ == before;
             const ULONGLONG afterPoll = GetTickCount64();
             lastPollAt_ = afterPoll;
-            suppressDirUntil_ = NextWpnSuppressUntil(afterPoll, suppressDirUntil_, triggeredByDir && !wasRescan, outcome.changed, noOpStreak_);
+            lastShmCheckAt_ = afterPoll;
+            lastAccessCheckAt_ = afterPoll;
+            suppressDirUntil_ = afterPoll + kWpnSelfEchoMs;
         } catch (const winrt::hresult_error& e) {
             if (ShouldLogWpnFailure(++failures_))
                 Log(L"listener: read failed 0x%08X (%d in a row)", unsigned(e.code()), failures_);
@@ -471,9 +531,15 @@ private:
             return;
         }
         HANDLE handles[2] = {wake_, watcher_.Event()};
-        const DWORD res = WaitForMultipleObjects(2, handles, FALSE, waitMs);
-        if (res == WAIT_OBJECT_0 + 1)
-            ApplyWpnWatchConsume(dirState_, watcher_.ConsumeChanged(), GetTickCount64(), suppressDirUntil_);
+        if (WaitForMultipleObjects(2, handles, FALSE, waitMs) != WAIT_OBJECT_0 + 1)
+            return;
+        const WatchEvent ev = watcher_.ConsumeChanged();
+        const ULONGLONG now = GetTickCount64();
+        if (ev == WatchEvent::None)
+            return;
+        if (ignoreEcho_ && now < suppressDirUntil_)
+            return;
+        pendingPollAt_ = WpnChangeDeadline(now, suppressDirUntil_, pendingPollAt_);
     }
 
     void PublishAccess(bool allowed)
@@ -493,21 +559,101 @@ private:
     const std::atomic<bool>& always_;
     wunm::UserNotificationListenerAccessStatus access_;
     WpnDirWatcher watcher_;
+    std::wstring dbPath_;
+    std::wstring shmPath_;
+    std::optional<WpnToastSignature> lastToastSig_;
+    std::optional<WpnShmStamp> lastShmStamp_;
     std::map<uint32_t, SeenToast> seen_;
     std::vector<ForegroundApp> recentForeground_;
     bool first_ = true;
     bool hasActiveToast_ = false;
-    WpnPendingDirState dirState_;
+    ULONGLONG pendingPollAt_ = 0;
     int posted_ = 0;
-    int noOpStreak_ = 0;
     int failures_ = 0; // reads failed in a row: the next waits WpnFailureBackoffMs
     ULONGLONG lastPollAt_ = 0;
+    ULONGLONG lastShmCheckAt_ = 0;
     ULONGLONG suppressDirUntil_ = 0;
+    bool ignoreEcho_ = false;
     ULONGLONG lastAccessCheckAt_ = GetTickCount64();
     ULONGLONG lastWatchRetryAt_ = lastAccessCheckAt_;
 };
 
 } // namespace
+
+std::optional<WpnToastSignature> ReadWpnToastSignature(const std::wstring& dbPath)
+{
+    if (dbPath.empty())
+        return std::nullopt;
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, dbPath.data(), int(dbPath.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0)
+        return std::nullopt;
+    std::string utf8(size_t(needed), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, dbPath.data(), int(dbPath.size()), utf8.data(), needed, nullptr, nullptr) <= 0)
+        return std::nullopt;
+
+    sqlite3* rawDb = nullptr;
+    const int openRc = sqlite3_open_v2(utf8.c_str(), &rawDb, SQLITE_OPEN_READONLY, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db(rawDb, &sqlite3_close_v2);
+    if (openRc != SQLITE_OK || !db)
+        return std::nullopt;
+    sqlite3_busy_timeout(db.get(), 20);
+    if (sqlite3_exec(db.get(), "PRAGMA query_only=ON;", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return std::nullopt;
+
+    sqlite3_stmt* rawStmt = nullptr;
+    static constexpr const char* kSql = "SELECT Id, [Order], DataVersion, ArrivalTime, Payload FROM Notification WHERE Type LIKE 'toast%' ORDER BY Id";
+    const int prepRc = sqlite3_prepare_v2(db.get(), kSql, -1, &rawStmt, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(rawStmt, &sqlite3_finalize);
+    if (prepRc != SQLITE_OK || !stmt)
+        return std::nullopt;
+
+    WpnToastSignature sig{.hash = 14695981039346656037ULL, .count = 0};
+    auto mixByte = [&](uint8_t b) {
+        sig.hash ^= b;
+        sig.hash *= 1099511628211ULL;
+    };
+    auto mixU64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+            mixByte(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+    };
+
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        ++sig.count;
+        for (int col = 0; col < 4; ++col)
+            mixU64(static_cast<uint64_t>(sqlite3_column_int64(stmt.get(), col)));
+        const int blobBytes = sqlite3_column_bytes(stmt.get(), 4);
+        mixU64(static_cast<uint64_t>(blobBytes));
+        if (blobBytes > 0) {
+            if (const void* blob = sqlite3_column_blob(stmt.get(), 4)) {
+                for (const uint8_t b : std::span<const uint8_t>(static_cast<const uint8_t*>(blob), size_t(blobBytes)))
+                    mixByte(b);
+            }
+        }
+    }
+    if (rc != SQLITE_DONE)
+        return std::nullopt;
+    return sig;
+}
+
+std::optional<WpnShmStamp> ReadWpnShmStamp(const std::wstring& shmPath)
+{
+    if (shmPath.empty())
+        return std::nullopt;
+    const HANDLE h = CreateFileW(shmPath.c_str(), FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return std::nullopt;
+    std::array<uint8_t, 96> buf{};
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, buf.data(), DWORD(buf.size()), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != buf.size() || std::memcmp(buf.data(), buf.data() + 48, 48) != 0)
+        return std::nullopt;
+    WpnShmStamp stamp;
+    std::memcpy(stamp.header.data(), buf.data(), stamp.header.size());
+    return stamp;
+}
 
 std::vector<Notice> DiffGoneToasts(const std::map<uint32_t, SeenToast>& seen, const std::map<uint32_t, SeenToast>& now, bool first, bool notifyAlways,
                                    const std::function<bool(const SeenToast&)>& senderInFront)

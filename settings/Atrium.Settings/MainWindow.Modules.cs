@@ -126,7 +126,7 @@ public sealed partial class MainWindow
     private sealed class PanelInk
     {
         public readonly SolidColorBrush Text = new(), Sub = new(), Faint = new(), Hover = new(), Divider = new(), Card = new(), Border = new(),
-                                        Wash45 = new(), Search = new(), Track = new(), Quiet = new(), Level = new(), OnFill = new(),
+                                        Wash45 = new(), Search = new(), Track = new(), Quiet = new(), Level = new(), LevelEdge = new(), OnFill = new(),
                                         Disabled = new(), DisabledTrack = new(), DisabledGlyph = new(), Chevron = new(), Ring = new();
         public bool? Dark;
 
@@ -149,8 +149,9 @@ public sealed partial class MainWindow
             Track.Color = A(Text.Color, 0.14);
             Quiet.Color = A(Text.Color, 0.16);
             Ring.Color = A(Text.Color, 0.18);
-            Level.Color = A(Text.Color, 0.9);
-            OnFill.Color = dark ? Color.FromArgb(247, 255, 255, 255) : Color.FromArgb(247, 18, 18, 23);
+            Level.Color = Color.FromArgb(dark ? (byte)250 : (byte)184, 250, 251, 253);
+            LevelEdge.Color = Color.FromArgb(dark ? (byte)43 : (byte)0, 69, 74, 85);
+            OnFill.Color = Color.FromArgb(240, 64, 70, 80);
             Disabled.Color = A(Text.Color, 0.4);
             DisabledTrack.Color = A(Text.Color, 0.08);
             DisabledGlyph.Color = A(Text.Color, 0.35);
@@ -272,6 +273,7 @@ public sealed partial class MainWindow
         protected double Now { get; set; }
         protected bool Ticking { get; private set; }
         private bool _open, _popPending;
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer? _replayTimer;
         private long _last;
         private int _posted, _applied;
         private string _postedKey = "";
@@ -352,7 +354,15 @@ public sealed partial class MainWindow
             if (Fit()) Kick();
         }
 
-        public void Leave() { if (!Active) return; Active = false; StopTicking(); Left(); }
+        public void Leave()
+        {
+            _replayTimer?.Stop();
+            _replayTimer = null;
+            if (!Active) return;
+            Active = false;
+            StopTicking();
+            Left();
+        }
         public void Stop() { Leave(); _worker.Stop(); }
         public void Resize() { if (!Active) return; _postedKey = ""; if (Fit()) Kick(); }
 
@@ -670,14 +680,16 @@ public sealed partial class MainWindow
         // The popup closes and opens again (a choice of where it opens): `between` runs while it is away.
         protected void Replay(Action between)
         {
-            if (!_open || !HasFrame) { between(); return; }
+            _replayTimer?.Stop();
+            if (!_open || !HasFrame) { _replayTimer = null; between(); return; }
             PopOut();
-            var timer = M.DispatcherQueue.CreateTimer();
+            var timer = _replayTimer = M.DispatcherQueue.CreateTimer();
             timer.Interval = TimeSpan.FromMilliseconds(160);
             timer.IsRepeating = false;
             timer.Tick += (_, _) =>
             {
-                if (M._updatesClosed) return;
+                if (!ReferenceEquals(_replayTimer, timer) || !Active || M._session.Closed) return;
+                _replayTimer = null;
                 between();
                 _postedKey = "";
                 if (Active && _open) PopIn();

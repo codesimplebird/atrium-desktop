@@ -4,18 +4,16 @@
 #include "log.h"
 #include "posted.h"
 #include "render/capture.h"
-#include "render/ui_font.h"
-#include "render/wifi_glyph.h"
 #include "shell/displays.h"
 #include "shell/games.h"
 #include "shell/radios.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_taskbar.h"
+#include "shell/system_monitor.h"
 #include "shell/tray_model.h"
-#include "ui/popup_theme.h"
-#include "ui/widget_faces.h"
 
 #include <dwmapi.h>
+#include <objbase.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -26,40 +24,18 @@ namespace atrium {
 
 namespace {
 
-// macOS's menu bar: 24 high, 13 text, titles 9 apart from their highlight's edge. Its symbols share one
-// visual size (about the text's): kGlyphPx for font symbols, the Wi-Fi fan kFanR high, the battery
-// kBatteryW wide; the kept apps' icons kAppPx, clear of the screen's edge.
-constexpr float kHeight = 24, kTextPx = 13, kTitlePad = 9, kEdge = 10, kSlotW = 30, kPlateInset = 2.5f, kPlateR = 5;
-constexpr float kGlyphPx = 14, kFanR = 10, kBatteryW = 24, kPercentPx = 12, kAppPx = 14;
-constexpr float kTipFontPx = 12, kTipPadX = 10, kTipPadY = 5, kTipMinH = 24, kTipRadius = 7;
-constexpr UINT_PTR kClockTimer = 0x4D31, kPointerTimer = 0x4D32, kTipTimer = 0x4D33, kRemoveRetryTimer = 0x4D34;
-constexpr UINT kPointerMs = 50, kTipDelayMs = 350, kRemoveRetryMs = 1000;
+constexpr UINT_PTR kClockTimer = 0x4D31, kPointerTimer = 0x4D32, kTipTimer = 0x4D33, kRemoveRetryTimer = 0x4D34, kStackTimer = 0x4D35, kNetTimer = 0x4D36;
+constexpr UINT kPointerMs = 50, kRemoveRetryMs = 1000, kStackMs = 1000, kNetMs = 1000;
+constexpr DWORD kSysMonMs = 1000, kSysMonWarmupMs = 250;
 constexpr ULONGLONG kLeaveMs = 450;
 constexpr DWORD kRadioEveryMs = 20000; // Bluetooth turned on or off elsewhere shows within this
 
-MenuBar* g_menuBar = nullptr; // the WinEvent callback's
+std::vector<MenuBar*> g_menuBars; // all live menu bars (UI thread)
+HWINEVENTHOOK g_foregroundHooks[2]{}; // shared foreground/move-size hooks across every menu bar
 
 UINT AppBarNotice()
 {
     static const UINT kNotice = RegisterWindowMessageW(L"Atrium.MenuBar.AppBar");
-    return kNotice;
-}
-
-UINT WeatherNotice()
-{
-    static const UINT kNotice = RegisterWindowMessageW(L"Atrium.MenuBar.Weather");
-    return kNotice;
-}
-
-UINT IconsNotice() // wParam: iconGen_ they were read for, lParam: std::vector<IconImage>* (taken)
-{
-    static const UINT kNotice = RegisterWindowMessageW(L"Atrium.MenuBar.Icons");
-    return kNotice;
-}
-
-UINT RadioNotice() // wParam: a Bluetooth radio is there, lParam: it is on
-{
-    static const UINT kNotice = RegisterWindowMessageW(L"Atrium.MenuBar.Radios");
     return kNotice;
 }
 
@@ -72,40 +48,12 @@ bool SystemUsesLight()
     return v != 0;
 }
 
-// SetWindowCompositionAttribute's accent (user32, no header): the acrylic blur behind the window.
-struct AccentPolicy {
-    int state;
-    int flags;
-    DWORD color; // AABBGGRR
-    int animation;
-};
-struct CompositionData {
-    DWORD attribute;
-    PVOID data;
-    SIZE_T size;
-};
-constexpr DWORD kAccentPolicy = 19;
-constexpr int kAccentDisabled = 0, kAccentAcrylic = 4;
-
-void SetAccent(HWND hwnd, int state, DWORD color)
-{
-    using Fn = BOOL(WINAPI*)(HWND, CompositionData*);
-    static auto fn = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
-    if (!fn)
-        return;
-    AccentPolicy accent{state, 2, color, 0};
-    CompositionData data{kAccentPolicy, &accent, sizeof(accent)};
-    fn(hwnd, &data);
-}
-
 D2D1_COLOR_F Rgba(uint32_t rgb, float a) { return D2D1::ColorF(rgb, a); }
-
-std::wstring Degrees(float t) { return std::to_wstring(int(std::lround(t))) + L"°"; }
-
-std::wstring Percent(const SystemStatus& s) { return s.batteryPercent < 0 ? std::wstring() : std::to_wstring(s.batteryPercent) + L"%"; }
 
 bool AllowRaise(std::map<HWND, std::pair<int, ULONGLONG>>& raises, HWND target)
 {
+    if (target && (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0)
+        return true;
     const ULONGLONG now = GetTickCount64();
     for (auto it = raises.begin(); it != raises.end();)
         it = (now - it->second.second > 10000 || !IsWindow(it->first)) ? raises.erase(it) : std::next(it);
@@ -113,27 +61,14 @@ bool AllowRaise(std::map<HWND, std::pair<int, ULONGLONG>>& raises, HWND target)
     return ++count.first <= 4;
 }
 
-bool SameTraySlotBinding(const TrayIcon* a, const TrayIcon* b)
-{
-    if (!a || !b)
-        return a == b;
-    return a->hostKey == b->hostKey && a->recordId == b->recordId && a->pid == b->pid;
-}
-
-std::wstring TrimTipText(std::wstring_view s)
-{
-    const size_t first = s.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring_view::npos)
-        return {};
-    const size_t last = s.find_last_not_of(L" \t\r\n");
-    return std::wstring(s.substr(first, last - first + 1));
-}
-
 } // namespace
 
-MenuBar::MenuBar(HINSTANCE instance) : surface_(instance, L"Atrium Menu Bar", false, 0)
+MenuBar::MenuBar(HINSTANCE instance, std::wstring display, bool ownsSources)
+    : surface_(instance, L"Atrium Menu Bar", false, 0),
+      displayOverride_(std::move(display)),
+      ownsSources_(ownsSources)
 {
-    g_menuBar = this;
+    g_menuBars.push_back(this);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.put()));
     surface_.SetGlassless(true);
     surface_.SetRadius(0);
@@ -160,21 +95,32 @@ MenuBar::MenuBar(HINSTANCE instance) : surface_(instance, L"Atrium Menu Bar", fa
 
 MenuBar::~MenuBar()
 {
+    on_ = false;
+    std::erase(g_menuBars, this);
+    SyncForegroundHooks();
+    if (surface_.Hwnd() && GetCapture() == surface_.Hwnd())
+        ReleaseCapture();
     HideHoverTip();
     tooltip_.reset();
     StopRadios();
-    if (iconThread_.joinable())
-        iconThread_.join();
+    StopSysMon();
+    net_.SetActive(false);
     weatherSource_.reset();
-    UnhookEvents();
-    UpdateAppBar(false);
-    if (g_menuBar == this)
-        g_menuBar = nullptr;
+    appBar_.Release(surface_.Hwnd(), kRemoveRetryTimer, kRemoveRetryMs, true);
 }
 
-void MenuBar::UnhookEvents()
+void MenuBar::SyncForegroundHooks()
 {
-    for (HWINEVENTHOOK& h : hooks_) {
+    const bool anyOn = std::ranges::any_of(g_menuBars, [](const MenuBar* bar) { return bar->on_; });
+    if (anyOn) {
+        const DWORD evs[] = {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND};
+        for (int i = 0; i < 2; ++i)
+            if (!g_foregroundHooks[i])
+                g_foregroundHooks[i] =
+                    SetWinEventHook(evs[i], evs[i], nullptr, &MenuBar::ForegroundEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        return;
+    }
+    for (HWINEVENTHOOK& h : g_foregroundHooks) {
         if (h) {
             UnhookWinEvent(h);
             h = nullptr;
@@ -182,8 +128,23 @@ void MenuBar::UnhookEvents()
     }
 }
 
-void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>& items, const std::vector<PinnedApp>& apps)
+bool MenuBar::SetDisplayOverride(std::wstring display)
 {
+    if (display == displayOverride_)
+        return false;
+    displayOverride_ = std::move(display);
+    return true;
+}
+
+void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>& items, const std::vector<PinnedApp>& apps, bool monochrome)
+{
+    const bool iconsChanged = monochrome_ != monochrome;
+    if (iconsChanged) {
+        monochrome_ = monochrome;
+        // Invalidate the slot contents, keeping app identities and the shell images already loaded.
+        for (auto& cache : slotBitmapCache_)
+            cache = {};
+    }
     const bool appsChanged = apps != apps_;
     const bool changed = style != style_ || items != shownItems_ || appsChanged;
     style_ = style;
@@ -201,11 +162,13 @@ void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>
         SyncAppSlots();
     }
     if (on == on_) {
-        if (!on_ && (appBar_ || appBarRemovePending_))
+        if (!on_ && appBar_.Active())
             UpdateAppBar(false);
         if (on && changed) {
             UpdateSources();
             ApplyBackdrop();
+        }
+        if (on && (changed || iconsChanged)) {
             Layout();
             surface_.Invalidate();
         }
@@ -213,26 +176,26 @@ void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>
     }
     on_ = on;
     if (on) {
-        KillTimer(surface_.Hwnd(), kRemoveRetryTimer);
-        appBarRemovePending_ = false;
-        appBarRemoveRetries_ = 0;
         // A full-screen app coming to the front: the bar steps aside (UpdateShown).
-        const DWORD evs[] = {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND};
-        for (int i = 0; i < 2; ++i)
-            hooks_[i] = SetWinEventHook(evs[i], evs[i], nullptr, &MenuBar::ForegroundEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+        SyncForegroundHooks();
         clock_ = Clock();
         UpdateSources();
         Place();
-        SetTimer(surface_.Hwnd(), kClockTimer, 1000, nullptr);
+        ScheduleClockTimer();
+        SetTimer(surface_.Hwnd(), kStackTimer, kStackMs, nullptr);
         Log(L"menubar: on (%s%s)", style_ == MenuBarStyle::System ? L"system, " : L"",
             Look() == MenuBarStyle::Dark        ? L"dark" :
             Look() == MenuBarStyle::Transparent ? L"transparent" :
                                                   L"light");
         return;
     }
-    UnhookEvents();
+    SyncForegroundHooks();
     KillTimer(surface_.Hwnd(), kClockTimer);
+    KillTimer(surface_.Hwnd(), kStackTimer);
     KillTimer(surface_.Hwnd(), kPointerTimer);
+    KillTimer(surface_.Hwnd(), kNetTimer);
+    if (GetCapture() == surface_.Hwnd())
+        ReleaseCapture();
     HideHoverTip();
     if (onTrayHover)
         onTrayHover(nullptr, {});
@@ -249,36 +212,18 @@ void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>
     Log(L"menubar: off");
 }
 
-void MenuBar::SetMusic(std::shared_ptr<MusicFeed> feed, bool shown, std::wstring tip)
-{
-    const bool relayout = shown != musicShown_;
-    musicFeed_ = std::move(feed);
-    musicShown_ = shown;
-    musicTip_ = std::move(tip);
-    if (!on_)
-        return;
-    if (relayout)
-        Layout();
-    UpdateHoverTip();
-    surface_.Invalidate();
-}
-
-void MenuBar::WakeMusic()
-{
-    if (on_ && musicShown_ && Shows(L"nowplaying"))
-        surface_.Invalidate();
-}
-
-bool MenuBar::Shows(const wchar_t* id) const { return std::ranges::find(shownItems_, id) != shownItems_.end(); }
-
-// The forecast is fetched, and the radios read, only while the bar shows their entries.
+// The forecast is fetched, and the radios read, only while the owning bar shows their entries.
 void MenuBar::UpdateSources()
 {
+    if (!ownsSources_)
+        return;
     const bool weather = on_ && Shows(L"weather");
     if (weather && !weatherSource_) {
-        weatherSource_ = std::make_unique<WeatherSource>(surface_.Hwnd(), WeatherNotice());
+        weatherSource_ = std::make_unique<WeatherSource>(surface_.Hwnd(), kMsgWeather);
         weatherSource_->SetLocation(weatherLocation_);
         weather_ = weatherSource_->Latest(); // the last one kept, until the first fetch
+        if (onWeatherChanged)
+            onWeatherChanged(weather_);
         weatherSource_->SetActive(true);
     } else if (!weather && weatherSource_) {
         weatherSource_.reset();
@@ -290,35 +235,93 @@ void MenuBar::UpdateSources()
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             do {
                 const RadioState r = QueryRadios();
-                PostMessageW(hwnd, RadioNotice(), r.btPresent, r.btOn);
+                PostMessageW(hwnd, kMsgRadio, r.btPresent, r.btOn);
             } while (WaitForSingleObject(quit, kRadioEveryMs) == WAIT_TIMEOUT);
             winrt::uninit_apartment();
         });
     } else if (!radios) {
         StopRadios();
     }
+    const bool netspeed = on_ && Shows(L"netspeed");
+    if (netspeed) {
+        if (!net_.Active()) {
+            net_.SetActive(true);
+            net_.Sample();
+            netSpeed_ = {net_.UpBps(), net_.DownBps(), net_.Linked()};
+            if (onNetSpeedChanged)
+                onNetSpeedChanged(netSpeed_);
+            SetTimer(surface_.Hwnd(), kNetTimer, kNetMs, nullptr);
+        }
+    } else {
+        KillTimer(surface_.Hwnd(), kNetTimer);
+        if (net_.Active()) {
+            net_.SetActive(false);
+            netSpeed_ = {};
+            if (onNetSpeedChanged)
+                onNetSpeedChanged(netSpeed_);
+        }
+    }
+    const bool sysmon = on_ && Shows(L"sysmon");
+    if (sysmon && !sysmonThread_.joinable()) {
+        sysMon_ = {};
+        if (MEMORYSTATUSEX ms{sizeof(ms)}; GlobalMemoryStatusEx(&ms))
+            sysMon_.ram = std::clamp(int(ms.dwMemoryLoad), 0, 100);
+        if (onSysMonChanged)
+            onSysMonChanged(sysMon_);
+        sysmonQuit_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        sysmonThread_ = std::thread([hwnd = surface_.Hwnd(), quit = sysmonQuit_] {
+            SystemMonitor mon;
+            mon.Prime();
+            DWORD waitMs = kSysMonWarmupMs;
+            while (WaitForSingleObject(quit, waitMs) == WAIT_TIMEOUT) {
+                const SystemUsage u = mon.Sample();
+                PostMessageW(hwnd, kMsgSysMon, WPARAM((u.cpuPercent & 0xFF) | ((u.ramPercent & 0xFF) << 8)), LPARAM(u.gpuPercent));
+                waitMs = kSysMonMs;
+            }
+        });
+    } else if (!sysmon) {
+        StopSysMon();
+    }
 }
 
 // Read off the UI thread (the shell blocks), at the size the bar shows them on its display.
 void MenuBar::LoadAppIcons()
 {
-    if (apps_.empty())
+    const HWND hwnd = surface_.Hwnd();
+    if (apps_.empty() || !hwnd)
         return;
-    if (iconThread_.joinable())
-        iconThread_.join();
-    std::vector<std::wstring> names;
-    names.reserve(apps_.size());
+    struct IconJob {
+        unsigned gen = 0;
+        HWND hwnd = nullptr;
+        int px = 16;
+        std::vector<std::wstring> names;
+    };
+    auto job = std::make_unique<IconJob>();
+    job->gen = iconGen_;
+    job->hwnd = hwnd;
+    job->px = std::max(96, int(std::lround(kAppH * scale_)));
+    job->names.reserve(apps_.size());
     for (const PinnedApp& app : apps_)
-        names.push_back(!app.path.empty() ? app.path : L"shell:AppsFolder\\" + app.aumid);
-    const int px = std::max(16, int(std::lround(16 * PopupScale(rect_.right > rect_.left ? rect_ : RECT{0, 0, 1, 1}))));
-    iconThread_ = std::thread([hwnd = surface_.Hwnd(), gen = iconGen_, names = std::move(names), px] {
-        winrt::init_apartment(winrt::apartment_type::single_threaded);
-        auto icons = std::make_unique<std::vector<IconImage>>(names.size());
-        for (size_t i = 0; i < names.size(); ++i)
-            LoadShellImage(names[i], px, (*icons)[i]);
-        PostOwned(hwnd, IconsNotice(), gen, std::move(icons)); // the bar has them now
-        winrt::uninit_apartment();
-    });
+        job->names.push_back(!app.path.empty() ? app.path : L"shell:AppsFolder\\" + app.aumid);
+    auto cb = [](PTP_CALLBACK_INSTANCE, PVOID ctx) {
+        std::unique_ptr<IconJob> req(static_cast<IconJob*>(ctx));
+        if (!IsWindow(req->hwnd))
+            return;
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        auto icons = std::make_unique<std::vector<IconImage>>(req->names.size());
+        for (size_t i = 0; i < req->names.size(); ++i) {
+            if (!IsWindow(req->hwnd))
+                break;
+            LoadShellImage(req->names[i], req->px, (*icons)[i]);
+        }
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        if (IsWindow(req->hwnd))
+            PostOwned(req->hwnd, kMsgIcons, WPARAM(req->gen), std::move(icons));
+    };
+    if (TrySubmitThreadpoolCallback(cb, job.get(), nullptr)) {
+        [[maybe_unused]] IconJob* raw = job.release();
+    }
 }
 
 void MenuBar::StopRadios()
@@ -331,45 +334,33 @@ void MenuBar::StopRadios()
     radioQuit_ = nullptr;
 }
 
+void MenuBar::StopSysMon()
+{
+    if (!sysmonThread_.joinable())
+        return;
+    SetEvent(sysmonQuit_);
+    sysmonThread_.join();
+    CloseHandle(sysmonQuit_);
+    sysmonQuit_ = nullptr;
+}
+
 void MenuBar::RefreshDisplays()
 {
     if (on_)
         Place();
-    else if (appBar_ || appBarRemovePending_)
+    else if (appBar_.Active())
         UpdateAppBar(false);
 }
 
 void MenuBar::OnTaskbarCreated()
 {
     if (!on_) {
-        if (appBar_ || appBarRemovePending_)
+        if (appBar_.Active())
             UpdateAppBar(false);
         return;
     }
-    appBarNeedsReRegister_ = true;
+    appBar_.MarkNeedsReRegister();
     Place(true);
-}
-
-void MenuBar::SetStatus(const SystemStatus& status)
-{
-    if (status == status_)
-        return;
-    status_ = status;
-    if (on_) {
-        Layout();
-        surface_.Invalidate();
-    }
-}
-
-void MenuBar::SetIme(const std::wstring& glyph)
-{
-    if (glyph == ime_)
-        return;
-    ime_ = glyph;
-    if (on_) {
-        Layout();
-        surface_.Invalidate();
-    }
 }
 
 void MenuBar::WeatherChanged()
@@ -392,6 +383,8 @@ void MenuBar::SetWeatherLocation(const WeatherLocationOverride& location)
     if (weatherSource_) {
         weatherSource_->SetLocation(weatherLocation_);
         weather_ = weatherSource_->Latest();
+        if (onWeatherChanged)
+            onWeatherChanged(weather_);
         if (on_) {
             Layout();
             surface_.Invalidate();
@@ -406,68 +399,161 @@ void MenuBar::ReloadLanguage()
     if (!on_)
         return;
     clock_ = Clock();
+    ScheduleClockTimer();
     Layout();
     surface_.Invalidate();
 }
 
-RECT MenuBar::EntryRect(const std::wstring& key) const
-{
-    for (const Item& it : items_)
-        if (it.key == key)
-            return RECT{rect_.left + LONG(std::lround(it.left * scale_)), rect_.top, rect_.left + LONG(std::lround(it.right * scale_)), rect_.bottom};
-    return RECT{};
-}
-
 void CALLBACK MenuBar::ForegroundEvent(HWINEVENTHOOK, DWORD, HWND, LONG idObject, LONG, DWORD, DWORD)
 {
-    if (g_menuBar && idObject == OBJID_WINDOW && g_menuBar->on_) {
-        g_menuBar->UpdateShown();
-        g_menuBar->GuardStacking();
+    if (idObject != OBJID_WINDOW)
+        return;
+    const std::vector<MenuBar*> bars = g_menuBars;
+    for (MenuBar* bar : bars) {
+        if (std::ranges::find(g_menuBars, bar) != g_menuBars.end() && bar->on_) {
+            bar->UpdateShown();
+            bar->GuardStacking();
+        }
     }
+}
+
+HMONITOR MenuBar::ResolveMonitor(MONITORINFO& mi) const
+{
+    auto valid = [&](HMONITOR m) {
+        mi = {sizeof(mi)};
+        return m && GetMonitorInfoW(m, &mi) && !IsRectEmpty(&mi.rcMonitor);
+    };
+    if (!displayOverride_.empty()) {
+        const auto displays = ConnectedDisplays();
+        const auto it = std::ranges::find_if(displays, [&](const DisplayInfo& d) { return d.id == displayOverride_; });
+        if (it != displays.end() && valid(it->monitor))
+            return it->monitor;
+        if (!ownsSources_)
+            return nullptr;
+    }
+    HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    return valid(primary) ? primary : nullptr;
 }
 
 void MenuBar::Place(bool reRegister)
 {
     if (!on_)
         return;
-    HMONITOR monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{sizeof(mi)};
-    if (!GetMonitorInfoW(monitor, &mi))
+    HMONITOR monitor = ResolveMonitor(mi);
+    if (!monitor) {
+        monitor_ = nullptr;
+        UpdateAppBar(false);
+        surface_.Hide(false);
+        shown_ = false;
         return;
+    }
+    const HMONITOR prevMonitor = monitor_;
+    const float prevScale = scale_;
     monitor_ = monitor;
     scale_ = PopupScale(mi.rcMonitor);
     rect_ = RECT{mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.top + LONG(std::lround(kHeight * scale_))};
-    UpdateAppBar(true, reRegister);
+    if (scale_ != prevScale && !apps_.empty()) {
+        for (auto& cache : slotBitmapCache_)
+            cache = {};
+        ++iconGen_;
+        appIcons_.assign(apps_.size(), IconImage{});
+        LoadAppIcons();
+    }
+    const bool monitorChanged = prevMonitor != nullptr && prevMonitor != monitor_;
+    if (monitorChanged) {
+        if (appBar_.Active())
+            UpdateAppBar(false);
+        steppedAside_ = revealed_ = false;
+        edgeDwell_.Reset();
+        leftAt_ = 0;
+        KillTimer(surface_.Hwnd(), kPointerTimer);
+    }
+    UpdateAppBar(true, reRegister || monitorChanged);
     Layout();
     shown_ = false; // placed anew: UpdateShown shows it there
     UpdateShown();
 }
 
-void MenuBar::UpdateShown()
+namespace {
+
+bool IsShellFullscreenCandidate(HWND root, HMONITOR monitor)
+{
+    if (!root || !monitor || !IsWindow(root) || !IsWindowVisible(root) || IsIconic(root) || IsCloakedWindow(root))
+        return false;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(root, &pid) || pid == GetCurrentProcessId() || IsShellChromeWindow(root))
+        return false;
+    const LONG_PTR ex = GetWindowLongPtrW(root, GWL_EXSTYLE);
+    if (IsClickThroughLayered(ex))
+        return false;
+    if (!(ex & WS_EX_APPWINDOW) && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)))
+        return false;
+    RECT r{};
+    return MonitorFromWindow(root, MONITOR_DEFAULTTONULL) == monitor && GetWindowRect(root, &r) && CoversMonitor(root, r);
+}
+
+} // namespace
+
+void MenuBar::UpdateFullscreenStepping()
 {
     if (!on_ || !monitor_) {
         steppedAside_ = revealed_ = false;
+        shellFullscreenHwnd_ = nullptr;
         edgeDwell_.Reset();
         leftAt_ = 0;
         KillTimer(surface_.Hwnd(), kPointerTimer);
-    } else {
-        const bool fs = FullScreenInFront(monitor_);
-        if (fs != steppedAside_) {
-            steppedAside_ = fs;
-            if (steppedAside_) {
-                SetTimer(surface_.Hwnd(), kPointerTimer, kPointerMs, nullptr);
-            } else {
-                KillTimer(surface_.Hwnd(), kPointerTimer);
-                revealed_ = false;
-                edgeDwell_.Reset();
-                leftAt_ = 0;
-            }
-        }
-        if (steppedAside_ && revealed_ && BlocksEdgeReveal(monitor_)) {
+        return;
+    }
+    if (shellFullscreenHwnd_) {
+        HWND fg = GetForegroundWindow();
+        HWND root = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+        if (root != shellFullscreenHwnd_ || !IsShellFullscreenCandidate(shellFullscreenHwnd_, monitor_))
+            shellFullscreenHwnd_ = nullptr;
+    }
+    const bool fs = FullScreenInFront(monitor_) || shellFullscreenHwnd_ != nullptr;
+    if (fs != steppedAside_) {
+        steppedAside_ = fs;
+        if (steppedAside_) {
+            SetTimer(surface_.Hwnd(), kPointerTimer, kPointerMs, nullptr);
+        } else {
+            KillTimer(surface_.Hwnd(), kPointerTimer);
             revealed_ = false;
+            edgeDwell_.Reset();
             leftAt_ = 0;
         }
     }
+    if (steppedAside_ && revealed_ && BlocksEdgeReveal(monitor_)) {
+        revealed_ = false;
+        leftAt_ = 0;
+    }
+}
+
+void MenuBar::ShowOrRaiseSurface(HWND hwnd, bool wasVisible, bool osVisible)
+{
+    const CoverScan scan = ScanCoverAbove(!wasVisible || !osVisible);
+    if (wasVisible && osVisible) {
+        surface_.Move(rect_, true);
+        if ((revealed_ || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) && !scan.protectedAbove)
+            surface_.RaiseTopmost();
+        return;
+    }
+    if (wasVisible && !osVisible)
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if (scan.lowestProtected)
+        SetWindowPos(hwnd, scan.lowestProtected, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    if (wasVisible) {
+        surface_.Move(rect_, scan.protectedAbove);
+        if (!scan.protectedAbove)
+            surface_.RaiseTopmost();
+    } else {
+        surface_.Show(rect_, false, POINT{(rect_.left + rect_.right) / 2, rect_.top}, false, !scan.protectedAbove);
+    }
+}
+
+void MenuBar::UpdateShown()
+{
+    UpdateFullscreenStepping();
     const bool want = on_ && monitor_ && (!steppedAside_ || revealed_);
     const HWND hwnd = surface_.Hwnd();
     const bool osVisible = hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
@@ -475,34 +561,23 @@ void MenuBar::UpdateShown()
         return;
     shown_ = want;
     if (!want) {
+        if (hwnd && GetCapture() == hwnd)
+            ReleaseCapture();
         HideHoverTip();
         if (onTrayHover)
             onTrayHover(nullptr, {});
         hover_ = pressed_ = -1;
         tracking_ = false;
         surface_.Hide(false);
-        Log(L"menubar: steps aside (a full-screen app)");
+        HWND fg = GetForegroundWindow();
+        HWND root = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+        wchar_t cls[64] = {};
+        if (root)
+            GetClassNameW(root, cls, 64);
+        Log(L"menubar: steps aside (a full-screen app; shell=%p fg=%p cls=%s)", shellFullscreenHwnd_, root, cls);
         return;
     }
-    const bool wasVisible = surface_.Visible();
-    const CoverScan scan = ScanCoverAbove(!wasVisible || !osVisible);
-    if (wasVisible && osVisible) {
-        surface_.Move(rect_, true);
-        if ((revealed_ || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) && !scan.protectedAbove)
-            surface_.RaiseTopmost();
-    } else {
-        if (wasVisible && !osVisible)
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if (scan.lowestProtected)
-            SetWindowPos(hwnd, scan.lowestProtected, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        if (wasVisible) {
-            surface_.Move(rect_, scan.protectedAbove);
-            if (!scan.protectedAbove)
-                surface_.RaiseTopmost();
-        } else {
-            surface_.Show(rect_, false, POINT{(rect_.left + rect_.right) / 2, rect_.top}, false, !scan.protectedAbove);
-        }
-    }
+    ShowOrRaiseSurface(hwnd, surface_.Visible(), osVisible);
     ApplyBackdrop();
     surface_.Invalidate();
 }
@@ -602,7 +677,9 @@ MenuBar::CoverScan MenuBar::ScanCoverAbove(bool scanAll) const
         const bool coversMon = CoversMonitor(w, r);
         const LONG_PTR style = GetWindowLongPtrW(w, GWL_STYLE);
         const bool allowlistedTopmost = revealed_ && (ex & WS_EX_TOPMOST) && coversMon && IsEdgeSummonAllowlistedWindow(w);
-        const bool isProtected = ((ex & WS_EX_TOPMOST) && coversMon && !allowlistedTopmost) || IsGameWindow(w) || IsRemoteDesktopConnectionBarClass(cls) ||
+        const bool fgFullscreen = !revealed_ && fg && (w == fg || GetWindow(w, GW_OWNER) == fg) && coversMon && !IsShellChromeWindow(w);
+        const bool isProtected = ((ex & WS_EX_TOPMOST) && coversMon && !allowlistedTopmost) || fgFullscreen || IsGameWindow(w) ||
+                                 IsRemoteDesktopConnectionBarClass(cls) ||
                                  ShouldIgnoreTopmostOverlayWindow(cls, style, ex, fg && w == fg, fg && GetWindow(w, GW_OWNER) == fg, coversMon);
         if (isProtected) {
             scan.protectedAbove = true;
@@ -629,480 +706,120 @@ void MenuBar::GuardStacking()
     }
 }
 
+void MenuBar::ReleaseAppBar()
+{
+    on_ = false;
+    if (HWND hwnd = surface_.Hwnd())
+        KillTimer(hwnd, kStackTimer);
+    if (appBar_.Active())
+        appBar_.Release(surface_.Hwnd(), kRemoveRetryTimer, kRemoveRetryMs, true);
+}
+
 // The strip at the top of the screen is the bar's: maximized windows end below it.
 void MenuBar::UpdateAppBar(bool on, bool reRegister)
 {
-    APPBARDATA abd{sizeof(abd)};
-    abd.hWnd = surface_.Hwnd();
-    if (!abd.hWnd)
+    const HWND hwnd = surface_.Hwnd();
+    if (!hwnd)
         return;
-    UINT_PTR out = 0;
-    HWND currentTray = ShellTaskbar();
-    DWORD currentPid = 0;
-    if (currentTray)
-        GetWindowThreadProcessId(currentTray, &currentPid);
     if (!on) {
-        if (appBar_ || appBarRemovePending_ || appBarEverAttempted_) {
-            const bool removed = TryAppBarMessage(ABM_REMOVE, abd, out);
-            if (ConfirmMenuBarAppBarRemoval(removed, out, currentTray, currentPid, appBarShellTray_, appBarShellPid_)) {
-                appBar_ = false;
-                appBarRemovePending_ = false;
-                appBarNeedsReRegister_ = false;
-                appBarEverAttempted_ = false;
-                appBarRemoveRetries_ = 0;
-                appBarShellTray_ = nullptr;
-                appBarShellPid_ = 0;
-                KillTimer(surface_.Hwnd(), kRemoveRetryTimer);
-            } else {
-                ++appBarRemoveRetries_;
-                if (appBar_ || appBarRemoveRetries_ < kMaxRemoveRetries) {
-                    appBarRemovePending_ = true;
-                    SetTimer(surface_.Hwnd(), kRemoveRetryTimer, kRemoveRetryMs, nullptr);
-                } else {
-                    appBarRemovePending_ = false;
-                    appBarEverAttempted_ = false;
-                    appBarRemoveRetries_ = 0;
-                    KillTimer(surface_.Hwnd(), kRemoveRetryTimer);
-                }
-            }
-        } else {
-            appBarNeedsReRegister_ = false;
-            appBarRemoveRetries_ = 0;
-            appBarShellTray_ = nullptr;
-            appBarShellPid_ = 0;
-            KillTimer(surface_.Hwnd(), kRemoveRetryTimer);
-        }
+        appBar_.Release(hwnd, kRemoveRetryTimer, kRemoveRetryMs);
         return;
     }
     if (!on_)
         return;
-    KillTimer(surface_.Hwnd(), kRemoveRetryTimer);
-    appBarRemovePending_ = false;
-    appBarRemoveRetries_ = 0;
-    const bool sameConfirmedShell =
-        appBar_ && appBarShellTray_ != nullptr && currentTray == appBarShellTray_ && currentPid != 0 && currentPid == appBarShellPid_;
-    if (!sameConfirmedShell || reRegister || appBarNeedsReRegister_) {
-        abd.uCallbackMessage = AppBarNotice();
-        appBarEverAttempted_ = true;
-        if (!TryAppBarMessage(ABM_NEW, abd, out)) {
-            appBarNeedsReRegister_ = true;
-            return;
-        }
-        if (out == 0 && !sameConfirmedShell && currentTray != nullptr) {
-            UINT_PTR removeOut = 0;
-            TryAppBarMessage(ABM_REMOVE, abd, removeOut);
-            abd.uCallbackMessage = AppBarNotice();
-            out = 0;
-            if (!TryAppBarMessage(ABM_NEW, abd, out)) {
-                appBarNeedsReRegister_ = true;
-                return;
-            }
-        }
-        if (out != 0) {
-            appBar_ = true;
-            appBarNeedsReRegister_ = false;
-            appBarShellTray_ = currentTray;
-            appBarShellPid_ = currentPid;
-        } else if (sameConfirmedShell) {
-            appBarNeedsReRegister_ = false;
-        } else {
-            appBar_ = false;
-            appBarShellTray_ = nullptr;
-            appBarShellPid_ = 0;
-            appBarNeedsReRegister_ = true;
-            return;
-        }
-    }
-    const LONG h = rect_.bottom - rect_.top;
-    abd.uEdge = ABE_TOP;
-    abd.rc = rect_;
-    if (!TryAppBarMessage(ABM_QUERYPOS, abd, out)) {
-        appBarNeedsReRegister_ = true;
-        return;
-    }
-    abd.rc.bottom = abd.rc.top + h;
-    if (!TryAppBarMessage(ABM_SETPOS, abd, out)) {
-        appBarNeedsReRegister_ = true;
-        return;
-    }
-    if (!EqualRect(&abd.rc, &rect_))
-        Log(L"menubar: app bar granted (%ld,%ld,%ld,%ld), wanted (%ld,%ld,%ld,%ld)", abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom, rect_.left,
+    const AppBarReserveResult res =
+        appBar_.Reserve(hwnd, AppBarNotice(), kRemoveRetryTimer, monitor_, BarEdge::Top, rect_, int(rect_.bottom - rect_.top), reRegister);
+    if (res.ok && !res.exact) {
+        const RECT granted = appBar_.Rect();
+        Log(L"menubar: app bar granted (%ld,%ld,%ld,%ld), wanted (%ld,%ld,%ld,%ld)", granted.left, granted.top, granted.right, granted.bottom, rect_.left,
             rect_.top, rect_.right, rect_.bottom);
-}
-
-// Light and dark: the system's acrylic, tinted as macOS's bar; transparent: nothing behind the ink, but
-// an invisible piece of the bar's glass, through which its render thread measures what is behind it
-// region by region (WM_GLASS_INK), as for the popups: the ink follows it.
-void MenuBar::ApplyBackdrop()
-{
-    const MenuBarStyle look = Look();
-    const bool transparent = look == MenuBarStyle::Transparent;
-    surface_.SetGlassless(!transparent);
-    if (transparent) {
-        ShapeDip measure{D2D1::RectF(0, 0, float(rect_.right - rect_.left) / scale_, kHeight), 0};
-        measure.fade = 1;
-        surface_.SetShapes({measure});
-    }
-    switch (look) {
-    case MenuBarStyle::Light:
-    case MenuBarStyle::System: SetAccent(surface_.Hwnd(), kAccentAcrylic, 0x80F0F0F0); break;
-    case MenuBarStyle::Dark: SetAccent(surface_.Hwnd(), kAccentAcrylic, 0x70201E1E); break;
-    case MenuBarStyle::Transparent: SetAccent(surface_.Hwnd(), kAccentDisabled, 0); break;
     }
 }
 
-float MenuBar::TextWidth(const std::wstring& s, bool bold) const
+void MenuBar::ScheduleClockTimer()
 {
-    if (!dwrite_ || s.empty())
-        return 0;
-    return MeasureUiText(dwrite_.get(), s, kTextPx * scale_, bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL) / scale_;
-}
-
-std::wstring MenuBar::Clock() const
-{
+    if (!on_ || !surface_.Hwnd())
+        return;
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    wchar_t date[64]{}, time[32]{};
-    if (LanguageIsEnglish()) {
-        GetDateFormatEx(L"en-US", 0, &st, L"ddd MMM d", date, int(std::size(date)), nullptr);
-        // English words, but the user's own clock: 24-hour when their short time format is.
-        wchar_t pattern[80]{};
-        const bool hours24 =
-            GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTTIME, pattern, int(std::size(pattern))) > 0 && wcschr(pattern, L'H') != nullptr;
-        GetTimeFormatEx(L"en-US", TIME_NOSECONDS, &st, hours24 ? L"HH:mm" : nullptr, time, int(std::size(time)));
-    } else {
-        GetDateFormatEx(L"zh-CN", 0, &st, L"M月d日 ddd", date, int(std::size(date)), nullptr);
-        GetTimeFormatEx(L"zh-CN", 0, &st, L"HH:mm", time, int(std::size(time)));
-    }
-    return std::wstring(date) + L"  " + time;
+    const UINT elapsedMs = UINT(st.wSecond) * 1000U + UINT(st.wMilliseconds);
+    const UINT delayMs = std::clamp<UINT>(elapsedMs < 60000U ? (60000U - elapsedMs + 50U) : 60050U, 250U, 60100U);
+    SetTimer(surface_.Hwnd(), kClockTimer, delayMs, nullptr);
 }
 
-// The titles from the left, the entries from the right (DIP).
-void MenuBar::Layout()
+bool MenuBar::HandleAppBarNotice(WPARAM w, LPARAM l)
 {
-    items_.clear();
-    const float w = float(rect_.right - rect_.left) / scale_;
-    float x = kEdge;
-    auto title = [&](const wchar_t* id, const std::wstring& text, bool bold) {
-        if (!Shows(id))
-            return;
-        const float tw = std::ceil(TextWidth(text, bold)) + 2 * kTitlePad;
-        items_.push_back({std::wstring(L"#") + id, x, x + tw});
-        x += tw;
-    };
-    title(L"atrium", L"Atrium", true);
-    title(L"settings", Tr(L"Settings"), false);
-    title(L"files", Tr(L"Files"), false);
-    // The entries from the right end leftwards: the reverse of kMenuBarItems' order, then the kept apps.
-    float r = w - kEdge;
-    auto entry = [&](const wchar_t* id, float width) {
-        if (!Shows(id))
-            return;
-        items_.push_back({std::wstring(L"#") + id, r - width, r});
-        r -= width;
-    };
-    entry(L"clock", std::ceil(TextWidth(clock_, false)) + 2 * kTitlePad);
-    if (musicShown_)
-        entry(L"nowplaying", kSlotW);
-    entry(L"control", kSlotW);
-    entry(L"spotlight", kSlotW);
-    entry(L"network", kSlotW);
-    if (status_.battery) // the charge, then the symbol
-        entry(L"battery", kBatteryW + 5 + std::ceil(TextWidth(Percent(status_), false) * kPercentPx / kTextPx) + 2 * kTitlePad - 4);
-    if (btPresent_)
-        entry(L"bluetooth", kSlotW);
-    if (weather_.ok)
-        entry(L"weather", 18 + 4 + std::ceil(TextWidth(Degrees(weather_.temp), false)) + 2 * kTitlePad);
-    if (!ime_.empty())
-        entry(L"ime", std::max(kSlotW, std::ceil(TextWidth(ime_, false)) + 2 * kTitlePad));
-    entry(L"tray", kSlotW);
-    for (size_t i = appSlots_.size(); i-- > 0;) {
-        items_.push_back({L"#app:" + std::to_wstring(i), r - kSlotW, r});
-        r -= kSlotW;
-    }
-}
-
-int MenuBar::ItemAt(POINT px) const
-{
-    const float x = float(px.x) / scale_, y = float(px.y) / scale_;
-    if (y < 0 || y > kHeight)
-        return -1;
-    for (size_t i = 0; i < items_.size(); ++i)
-        if (x >= items_[i].left && x < items_[i].right)
-            return items_[i].key == L"#battery" ? -1 : int(i); // the charge is only shown
-    return -1;
-}
-
-void MenuBar::Paint(Canvas& c)
-{
-    // Transparent: the glass's measure decides the ink, region by region (its theme's ink and wash, which
-    // Canvas switches where what is behind needs the other). Light and dark: the look decides it.
-    const MenuBarStyle look = Look();
-    const bool adaptive = look == MenuBarStyle::Transparent && !c.panel;
-    const bool light = look == MenuBarStyle::Light;
-    if (!adaptive) {
-        c.ink.dark.clear();
-        c.theme = Theme::For(light);
-        c.inkDark = light ? 1.f : 0.f;
-    }
-    c.halo = look == MenuBarStyle::Transparent;
-    const D2D1_COLOR_F ink = adaptive ? c.theme.text : light ? Rgba(0x000000, 0.86f) : Rgba(0xFFFFFF, 0.94f);
-    // The plate under the pointer (pressed: deeper): a light wash of the ink's opposite (white over light ink).
-    D2D1_COLOR_F plate = adaptive ? c.theme.hover : light ? Rgba(0x000000, 0.14f) : Rgba(0xFFFFFF, 0.40f);
-    if (adaptive)
-        plate.a = std::min(1.f, plate.a * 2.f);
-    if (musicShown_ && musicFeed_ && Shows(L"nowplaying")) { // the bars move while the music plays
-        const double dt = musicMs_ > 0 ? c.now - musicMs_ : 0;
-        musicMs_ = c.now;
-        if (musicBars_.Step(musicFeed_->EffectivePeak(), musicFeed_->playing.load(std::memory_order_relaxed),
-                            musicFeed_->intensity.load(std::memory_order_relaxed), dt))
-            c.Continue();
-        else
-            musicMs_ = 0; // settled: the next frame starts afresh (WakeMusic)
-    }
-    const float w = float(rect_.right - rect_.left) / scale_;
-    if (look != MenuBarStyle::Transparent) // a hairline under the bar, as macOS draws it
-        c.Fill(D2D1::RectF(0, kHeight - 0.5f, w, kHeight), 0, light ? Rgba(0x000000, 0.08f) : Rgba(0x000000, 0.35f));
-    for (size_t i = 0; i < items_.size(); ++i) {
-        const Item& it = items_[i];
-        const float hot = int(i) == pressed_ ? 1.f : int(i) == hover_ ? 0.6f : 0.f;
-        if (hot > 0) { // grey under the pointer, deeper while pressed
-            D2D1_COLOR_F p = plate;
-            p.a *= hot;
-            c.Fill(D2D1::RectF(it.left, kPlateInset, it.right, kHeight - kPlateInset), kPlateR, p);
-        }
-        PaintEntry(c, it, ink);
-    }
-}
-
-bool MenuBar::SyncAppSlots()
-{
-    std::vector<AppSlot> next;
-    next.reserve(apps_.size());
-    for (size_t i = 0; i < apps_.size(); ++i) {
-        std::vector<std::shared_ptr<const TrayIcon>> icons;
-        if (i < appIds_.size() && trayIconsFor)
-            icons = trayIconsFor(appIds_[i].first, appIds_[i].second);
-        else if (i < appIds_.size() && trayIconFor) {
-            if (auto one = trayIconFor(appIds_[i].first, appIds_[i].second))
-                icons.push_back(std::move(one));
-        }
-        if (icons.empty()) {
-            next.push_back({i, nullptr});
+    if (w == ABN_POSCHANGED) {
+        if (!on_) {
+            // Explorer sending ABN_POSCHANGED means it still holds surface_.Hwnd().
+            appBar_.ArmRemove();
+            UpdateAppBar(false);
         } else {
-            for (auto& icon : icons)
-                next.push_back({i, std::move(icon)});
+            appBar_.InvalidatePos();
+            Place();
+            GuardStacking();
+        }
+    } else if (w == ABN_FULLSCREENAPP) {
+        if (l != 0 && monitor_) {
+            HWND fg = GetForegroundWindow();
+            HWND root = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+            shellFullscreenHwnd_ = IsShellFullscreenCandidate(root, monitor_) ? root : nullptr;
+        } else {
+            shellFullscreenHwnd_ = nullptr;
+        }
+        UpdateShown();
+    }
+    return true;
+}
+
+bool MenuBar::HandleStateMessage(UINT m, WPARAM w, LPARAM l)
+{
+    if (m == kMsgWeather) {
+        WeatherChanged();
+        return true;
+    }
+    if (m == kMsgIcons) {
+        auto icons = TakePosted<std::vector<IconImage>>(l);
+        if (icons && w == iconGen_ && icons->size() == apps_.size()) {
+            appIcons_ = std::move(*icons);
+            if (on_) {
+                Layout();
+                surface_.Invalidate();
+            }
+        }
+        return true;
+    }
+    if (m == kMsgRadio && (btPresent_ != (w != 0) || btOn_ != (l != 0))) {
+        btPresent_ = w != 0, btOn_ = l != 0;
+        if (onRadioChanged)
+            onRadioChanged(btPresent_, btOn_);
+        if (on_) {
+            Layout();
+            surface_.Invalidate();
         }
     }
-    const bool changed = next.size() != appSlots_.size() || !std::equal(next.begin(), next.end(), appSlots_.begin(), [](const AppSlot& a, const AppSlot& b) {
-                             return a.appIndex == b.appIndex && SameTraySlotBinding(a.tray.get(), b.tray.get());
-                         });
-    appSlots_ = std::move(next);
-    return changed;
-}
-
-std::shared_ptr<const TrayIcon> MenuBar::TrayForSlot(size_t slot) const { return slot < appSlots_.size() ? appSlots_[slot].tray : nullptr; }
-
-void MenuBar::TrayChanged()
-{
-    if (apps_.empty())
-        return;
-    const bool slotsChanged = SyncAppSlots();
-    if (!on_)
-        return;
-    if (slotsChanged) {
-        hover_ = pressed_ = -1;
-        Layout();
-        if (onTrayHover)
-            onTrayHover(nullptr, {});
-    }
-    UpdateHoverTip();
-    surface_.Invalidate();
-}
-
-// A kept app: its tray icon as the tray panel draws it (the picture it sends, a one-shade glyph in the
-// ink the bar needs there, the red dot pulsing while it waits for attention); else its app's icon.
-void MenuBar::PaintApp(Canvas& c, size_t slot, float cx, float mid)
-{
-    const D2D1_RECT_F ir = D2D1::RectF(cx - kAppPx / 2, mid - kAppPx / 2, cx + kAppPx / 2, mid + kAppPx / 2);
-    const std::shared_ptr<const TrayIcon> tray = TrayForSlot(slot);
-    if (tray && tray->image) {
-        const float dark = c.DarkAt(ir), inked = !tray->inked ? 0.f : tray->inkedOnLight ? dark : 1 - dark;
-        wchar_t key[64];
-        if (inked < 0.999f)
-            swprintf_s(key, L"menubar-tray|%llu|normal", tray->imageVersion), c.Image(key, *tray->image, ir, 1 - inked);
-        if (inked > 0.001f)
-            swprintf_s(key, L"menubar-tray|%llu|inked", tray->imageVersion), c.Image(key, *tray->inked, ir, inked);
-        if (trayAttention && trayAttention(*tray)) {
-            const float pulse = 0.72f + 0.28f * float(std::sin(c.now * 0.006));
-            c.Fill(D2D1::RectF(ir.right - 3, ir.top - 2, ir.right + 3, ir.top + 4), 3, D2D1::ColorF(0.96f, 0.22f, 0.25f, pulse));
-            c.Continue();
+    if (m == kMsgSysMon) {
+        const MenuBarSysMon next{int(w & 0xFF), int(l), int((w >> 8) & 0xFF)};
+        if (next != sysMon_) {
+            const bool gpuVisChanged = (next.gpu >= 0) != (sysMon_.gpu >= 0);
+            sysMon_ = next;
+            if (onSysMonChanged)
+                onSysMonChanged(sysMon_);
+            if (on_) {
+                if (gpuVisChanged)
+                    Layout();
+                surface_.Invalidate();
+            }
         }
-        return;
+        return true;
     }
-    const size_t appIdx = slot < appSlots_.size() ? appSlots_[slot].appIndex : slot;
-    if (appIdx < appIcons_.size() && !appIcons_[appIdx].Empty())
-        c.Image(L"menubar-app|" + std::to_wstring(iconGen_) + L"|" + std::to_wstring(appIdx), appIcons_[appIdx], ir);
-}
-
-std::wstring MenuBar::HoverTipTextFor(size_t itemIndex) const
-{
-    if (itemIndex < items_.size() && items_[itemIndex].key == L"#nowplaying")
-        return TrimTipText(musicTip_); // the track, as on the bar
-    if (itemIndex >= items_.size() || !items_[itemIndex].key.starts_with(L"#app:"))
-        return {};
-    const size_t slot = std::stoul(items_[itemIndex].key.substr(5));
-    if (const auto tray = TrayForSlot(slot)) {
-        if (const std::wstring tip = TrimTipText(tray->tip); !tip.empty())
-            return tip;
-    }
-    const size_t appIdx = slot < appSlots_.size() ? appSlots_[slot].appIndex : slot;
-    return appIdx < apps_.size() ? TrimTipText(apps_[appIdx].name) : std::wstring{};
-}
-
-void MenuBar::ArmHoverTip()
-{
-    KillTimer(surface_.Hwnd(), kTipTimer);
-    if (!on_ || !shown_ || hover_ < 0 || HoverTipTextFor(size_t(hover_)).empty()) {
-        HideHoverTip();
-        return;
-    }
-    if (tooltip_ && tooltip_->Visible()) {
-        ShowHoverTip();
-        return;
-    }
-    SetTimer(surface_.Hwnd(), kTipTimer, kTipDelayMs, nullptr);
-}
-
-void MenuBar::ShowHoverTip()
-{
-    if (!tooltip_ || !on_ || !shown_ || hover_ < 0 || size_t(hover_) >= items_.size()) {
-        HideHoverTip();
-        return;
-    }
-    const std::wstring text = HoverTipTextFor(size_t(hover_));
-    if (text.empty()) {
-        HideHoverTip();
-        return;
-    }
-    hoverTipText_ = text;
-    hoverTipItem_ = hover_;
-    const float wDip =
-        dwrite_ ?
-            std::clamp(std::ceil(MeasureUiText(dwrite_.get(), text, kTipFontPx * scale_, DWRITE_FONT_WEIGHT_NORMAL) / scale_) + 2 * kTipPadX, 40.f, 340.f) :
-            120.f;
-    const float hDip = std::max(kTipMinH, std::ceil(kTipFontPx * 1.4f) + 2 * kTipPadY);
-    hoverTipSize_ = D2D1::SizeF(wDip, hDip);
-    const RECT anchor = EntryRect(items_[size_t(hover_)].key);
-    const int tipW = std::max(1, int(std::lround(wDip * scale_)));
-    const int tipH = std::max(1, int(std::lround(hDip * scale_)));
-    const int cx = (anchor.left + anchor.right) / 2;
-    const int gap = std::max(4, int(std::lround(4 * scale_)));
-    int left = std::clamp(cx - tipW / 2, int(rect_.left + 4), std::max(int(rect_.left + 4), int(rect_.right - tipW - 4)));
-    int top = rect_.bottom + gap;
-    tooltip_->Show(RECT{left, top, left + tipW, top + tipH}, false, POINT{cx, anchor.bottom}, false, true);
-    tooltip_->Invalidate();
-}
-
-void MenuBar::HideHoverTip()
-{
-    KillTimer(surface_.Hwnd(), kTipTimer);
-    hoverTipItem_ = -1;
-    hoverTipText_.clear();
-    if (tooltip_ && tooltip_->Visible())
-        tooltip_->Hide(false);
-}
-
-void MenuBar::UpdateHoverTip()
-{
-    if (hoverTipItem_ < 0 || !tooltip_ || !tooltip_->Visible())
-        return;
-    if (hover_ < 0 || HoverTipTextFor(size_t(hover_)).empty()) {
-        HideHoverTip();
-        return;
-    }
-    ShowHoverTip();
-}
-
-void MenuBar::PaintEntry(Canvas& c, const Item& it, D2D1_COLOR_F ink)
-{
-    const float mid = kHeight / 2, cx = (it.left + it.right) / 2;
-    const D2D1_RECT_F all = D2D1::RectF(it.left, 0, it.right, kHeight), glyph = D2D1::RectF(cx - 9, mid - 9, cx + 9, mid + 9);
-    D2D1_COLOR_F faint = ink;
-    faint.a *= 0.45f;
-    if (it.key.starts_with(L"#app:"))
-        PaintApp(c, std::stoul(it.key.substr(5)), cx, mid);
-    else if (it.key == L"#atrium") // where macOS has its apple: the name, in bold
-        c.Text(L"Atrium", all, kTextPx, ink, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
-    else if (it.key == L"#settings")
-        c.Text(Tr(L"Settings"), all, kTextPx, ink, DWRITE_FONT_WEIGHT_NORMAL, 1);
-    else if (it.key == L"#files")
-        c.Text(Tr(L"Files"), all, kTextPx, ink, DWRITE_FONT_WEIGHT_NORMAL, 1);
-    else if (it.key == L"#clock")
-        c.Text(clock_, all, kTextPx, ink, DWRITE_FONT_WEIGHT_NORMAL, 1);
-    else if (it.key == L"#ime")
-        c.ImeGlyph(ime_, all, kTextPx, ink, DWRITE_FONT_WEIGHT_MEDIUM);
-    else if (it.key == L"#bluetooth")
-        c.Glyph(L"\uE702", glyph, kGlyphPx, btOn_ ? ink : faint);
-    else if (it.key == L"#weather") {
-        const float l = it.left + kTitlePad;
-        PaintWeatherSymbol(c, weather_.code, weather_.day, l + 9, mid, 16, ink);
-        c.Text(Degrees(weather_.temp), D2D1::RectF(l + 22, 0, it.right, kHeight), kTextPx, ink);
-    } else if (it.key == L"#network") {
-        if (status_.airplane)
-            c.Glyph(L"\uE709", glyph, kGlyphPx, ink);
-        else if (status_.connected && !status_.wifi)
-            c.Glyph(L"\uE839", glyph, kGlyphPx, ink);
-        else {
-            c.WifiFan(cx, mid, kFanR, status_.connected ? WifiSteps(status_.signal) : 0, ink);
-        }
-    } else if (it.key == L"#battery") {
-        // As macOS with its percentage shown: "68%", then the symbol.
-        const float right = it.right - kTitlePad + 2;
-        c.Battery(D2D1::RectF(right - kBatteryW, mid - kBatteryW / 4, right, mid + kBatteryW / 4), status_.batteryPercent, status_.charging, ink);
-        c.Text(Percent(status_), D2D1::RectF(it.left, 0, right - kBatteryW - 5, kHeight), kPercentPx, ink, DWRITE_FONT_WEIGHT_MEDIUM, 2);
-    } else if (it.key == L"#tray") { // the bar's tray entry, pointing down to its panel
-        c.Glyph(L"\uE70D", glyph, kGlyphPx - 2, ink);
-    } else if (it.key == L"#nowplaying") { // the bar's five bars (BarExtrasPainter::DrawMusic), in the menu bar's ink
-        const float side = 16, bar = side * 0.11f, gap = side * 0.0925f;
-        float x = cx - (float(MusicBars::kCount) * bar + float(MusicBars::kCount - 1) * gap) / 2;
-        for (size_t i = 0; i < MusicBars::kCount; ++i, x += bar + gap) {
-            const float h = std::max(bar, side * musicBars_.Height(i));
-            c.Fill(D2D1::RectF(x, mid - h / 2, x + bar, mid + h / 2), bar / 2, ink);
-        }
-    } else if (it.key == L"#spotlight") { // a magnifier, as macOS's
-        c.Glyph(L"\uE721", glyph, kGlyphPx - 1, ink);
-    } else if (it.key == L"#control") { // the control centre's two switches: light outlines, as macOS's
-        const float l = cx - 7, r = cx + 7;
-        c.Stroke(D2D1::RectF(l, mid - 5.6f, r, mid - 0.9f), 2.35f, ink, 1.1f);
-        c.Stroke(D2D1::RectF(l, mid + 0.9f, r, mid + 5.6f), 2.35f, ink, 1.1f);
-        c.Circle(l + 2.35f, mid - 3.25f, 1.5f, ink);
-        c.Circle(r - 2.35f, mid + 3.25f, 1.5f, ink);
-    }
+    return m == kMsgRadio;
 }
 
 bool MenuBar::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
 {
-    if (m == AppBarNotice() && AppBarNotice()) {
-        if (w == ABN_POSCHANGED) {
-            switch (DecideMenuBarPosChanged(on_, appBar_)) {
-            case MenuBarPosChangedAction::RemoveAppBar:
-                appBarRemovePending_ = true;
-                appBarRemoveRetries_ = 0;
-                UpdateAppBar(false);
-                break;
-            case MenuBarPosChangedAction::RePlace:
-                Place();
-                GuardStacking();
-                break;
-            case MenuBarPosChangedAction::Ignore: break;
-            }
-        } else if (w == ABN_FULLSCREENAPP) {
-            fullScreen_ = l != 0;
-            UpdateShown();
-        }
-        return true;
-    }
+    if (m == AppBarNotice() && AppBarNotice())
+        return HandleAppBarNotice(w, l);
     if (m == WM_SYSCOMMAND && (w & 0xFFF0) == SC_MINIMIZE) {
         result = 0;
         return true;
@@ -1116,29 +833,17 @@ bool MenuBar::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
         }
         return false;
     }
-    if (m == WeatherNotice() && WeatherNotice()) {
-        WeatherChanged();
-        return true;
-    }
-    if (m == IconsNotice() && IconsNotice()) {
-        const std::unique_ptr<std::vector<IconImage>> icons = TakePosted<std::vector<IconImage>>(l);
-        if (w == iconGen_ && icons->size() == apps_.size()) {
-            appIcons_ = std::move(*icons);
-            if (on_)
-                surface_.Invalidate();
+    if (m == WM_TIMECHANGE) {
+        if (on_) {
+            clock_ = Clock();
+            ScheduleClockTimer();
+            Layout();
+            surface_.Invalidate();
         }
-        return true;
+        return false;
     }
-    if (m == RadioNotice() && RadioNotice()) {
-        if (btPresent_ != (w != 0) || btOn_ != (l != 0)) {
-            btPresent_ = w != 0, btOn_ = l != 0;
-            if (on_) {
-                Layout();
-                surface_.Invalidate();
-            }
-        }
-        return true;
-    }
+    if (m == kMsgWeather || m == kMsgIcons || m == kMsgRadio || m == kMsgSysMon)
+        return HandleStateMessage(m, w, l);
     switch (m) {
     case WM_TIMER: return TimerMessage(w);
     case WM_DISPLAYCHANGE:
@@ -1146,7 +851,19 @@ bool MenuBar::Message(UINT m, WPARAM w, LPARAM l, LRESULT& result)
         RefreshDisplays(); // off, it holds no room: a display change at logon must not reserve one
         result = 0;
         return true;
-    default: return MouseMessage(m, POINT{GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+    case WM_CAPTURECHANGED:
+        if (reinterpret_cast<HWND>(l) != surface_.Hwnd() && pressed_ >= 0) {
+            pressed_ = -1;
+            surface_.Invalidate();
+        }
+        return true;
+    case WM_MOUSEMOVE:
+    case WM_MOUSELEAVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP: return MouseMessage(m, POINT{GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+    default: return false;
     }
 }
 
@@ -1155,18 +872,19 @@ bool MenuBar::TimerMessage(WPARAM w)
     if (w == kClockTimer) {
         if (!on_)
             return true;
-        HWND tray = ShellTaskbar();
-        DWORD pid = 0;
-        if (tray)
-            GetWindowThreadProcessId(tray, &pid);
-        const bool shellChanged = appBar_ && tray && (tray != appBarShellTray_ || pid != appBarShellPid_);
-        if (monitor_ && (appBarNeedsReRegister_ || shellChanged))
-            UpdateAppBar(true, true);
         if (std::wstring now = Clock(); now != clock_) {
             clock_ = std::move(now);
             Layout();
             surface_.Invalidate();
         }
+        ScheduleClockTimer();
+        return true;
+    }
+    if (w == kStackTimer) {
+        if (!on_)
+            return true;
+        if (monitor_ && appBar_.NeedsRefresh())
+            UpdateAppBar(true, true);
         UpdateShown();
         GuardStacking();
         return true;
@@ -1181,8 +899,25 @@ bool MenuBar::TimerMessage(WPARAM w)
         ShowHoverTip();
         return true;
     }
+    if (w == kNetTimer) {
+        if (!on_ || !ownsSources_ || !Shows(L"netspeed")) {
+            KillTimer(surface_.Hwnd(), kNetTimer);
+            return true;
+        }
+        net_.Sample();
+        const MenuBarNetSpeed next{net_.UpBps(), net_.DownBps(), net_.Linked()};
+        if (next != netSpeed_) {
+            netSpeed_ = next;
+            if (onNetSpeedChanged)
+                onNetSpeedChanged(netSpeed_);
+            surface_.Invalidate();
+        }
+        if (onNetSampled)
+            onNetSampled();
+        return true;
+    }
     if (w == kRemoveRetryTimer) {
-        if (!on_ && (appBar_ || appBarRemovePending_))
+        if (!on_ && appBar_.Active())
             UpdateAppBar(false);
         else
             KillTimer(surface_.Hwnd(), kRemoveRetryTimer);
@@ -1230,6 +965,7 @@ bool MenuBar::MouseMessage(UINT m, POINT pt)
         const int i = ItemAt(pt);
         if (i >= 0) {
             pressed_ = i;
+            SetCapture(surface_.Hwnd());
             surface_.Invalidate();
         }
         return true;
@@ -1238,6 +974,8 @@ bool MenuBar::MouseMessage(UINT m, POINT pt)
         const int i = ItemAt(pt);
         const bool same = i >= 0 && i == pressed_;
         pressed_ = -1;
+        if (GetCapture() == surface_.Hwnd())
+            ReleaseCapture();
         surface_.Invalidate();
         if (same)
             Press(i);
@@ -1253,46 +991,6 @@ bool MenuBar::MouseMessage(UINT m, POINT pt)
     }
     default: return false;
     }
-}
-
-// A right-hand entry: its panel opens below it.
-void MenuBar::Press(int index)
-{
-    const std::wstring key = items_[size_t(index)].key;
-    const RECT anchor = EntryRect(key);
-    if (key.starts_with(L"#app:")) { // its tray icon's click when it has one, as in the tray; else the app
-        const size_t slot = std::stoul(key.substr(5));
-        if (const auto tray = TrayForSlot(slot); tray && onTrayClick) {
-            onTrayClick(*tray, anchor, false);
-            return;
-        }
-        const size_t appIdx = slot < appSlots_.size() ? appSlots_[slot].appIndex : slot;
-        if (appIdx < apps_.size() && onApp)
-            onApp(apps_[appIdx]);
-    } else if (key == L"#atrium" && onAtrium)
-        onAtrium();
-    else if (key == L"#settings" && onSettings)
-        onSettings();
-    else if (key == L"#files" && onFiles)
-        onFiles();
-    else if (key == L"#clock" && onClock)
-        onClock(anchor, rect_);
-    else if (key == L"#network" && onWifi)
-        onWifi(anchor, rect_);
-    else if (key == L"#bluetooth" && onBluetooth)
-        onBluetooth(anchor, rect_);
-    else if (key == L"#control" && onControl)
-        onControl(anchor, rect_);
-    else if (key == L"#tray" && onTray)
-        onTray(anchor, rect_);
-    else if (key == L"#nowplaying" && onNowPlaying)
-        onNowPlaying(anchor, rect_);
-    else if (key == L"#spotlight" && onSpotlight)
-        onSpotlight();
-    else if (key == L"#weather" && onWeather)
-        onWeather(anchor, rect_);
-    else if (key == L"#ime" && onIme)
-        onIme();
 }
 
 } // namespace atrium

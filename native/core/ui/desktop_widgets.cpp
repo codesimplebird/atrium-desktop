@@ -7,6 +7,7 @@
 #include "log.h"
 #include "motion.h"
 #include "../posted.h"
+#include "shell/displays.h"
 #include "shell/media_session.h"
 #include "ui/now_playing_card.h"
 
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 #include <utility>
 
 namespace atrium {
@@ -66,6 +68,22 @@ std::vector<std::wstring> ReadDropPaths(IDataObject* data)
     }
     ReleaseStgMedium(&sm);
     return paths;
+}
+
+void PruneWidgetShelfKeys(std::unordered_set<std::wstring>& prev, Surface& surface, WidgetKind kind, const WidgetContent& content, const WidgetWorld& world)
+{
+    std::unordered_set<std::wstring> live;
+    if (world.shelf) {
+        for (size_t idx : ShelfVisibleItems(kind, content, *world.shelf)) {
+            const ShelfItem& it = (*world.shelf)[idx];
+            if (it.icon && !it.icon->Empty())
+                live.insert(L"shelf|" + it.path + L"|" + std::to_wstring(it.modified) + L"|" + std::to_wstring(it.icon->width));
+        }
+    }
+    for (const std::wstring& k : prev)
+        if (!live.contains(k))
+            surface.ForgetImage(k);
+    prev = std::move(live);
 }
 
 struct ShelfDropTarget : winrt::implements<ShelfDropTarget, IDropTarget> {
@@ -153,11 +171,14 @@ void DesktopWidgets::SetMaterial(WidgetMaterial material)
     if (material == material_)
         return;
     material_ = material;
-    for (auto& w : widgets_)
+    for (auto& w : widgets_) {
+        if (material_ != WidgetMaterial::Color)
+            w->shadow = {};
         if (w->surface) {
             w->surface->SetGlassless(material_ == WidgetMaterial::Color);
             w->surface->Invalidate();
         }
+    }
 }
 
 void DesktopWidgets::SetLocation(const WidgetLocationConfig& location)
@@ -232,6 +253,12 @@ DesktopWidgets::~DesktopWidgets()
     photoCv_.notify_one();
     if (photoWorker_.joinable())
         photoWorker_.join();
+    shelf_.reset();
+    media_.reset();
+    beat_.reset();
+    weather_.reset();
+    bluetooth_.reset();
+    network_.reset();
     if (zSentinel_)
         DestroyWindow(zSentinel_);
     if (topmostFloor_)
@@ -257,6 +284,7 @@ void DesktopWidgets::SetEnabled(bool on)
         SetTimer(host_, kTickTimer, 1000, nullptr);
         SetTimer(host_, kSafetyTimer, kSafetyNormalMs, nullptr);
         Build();
+        Tick();
         const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, flags);
         minHook_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnWinEvent, 0, 0, flags);
@@ -275,6 +303,7 @@ void DesktopWidgets::SetEnabled(bool on)
         KillTimer(host_, kRestackFollowupTimer);
         wasShowDesktop_ = false;
         restackPosted_ = false;
+        safetyDirty_ = false;
         restackFollowupStage_ = 0;
         weather_->SetActive(false);
         bluetooth_->SetActive(false);
@@ -285,20 +314,16 @@ void DesktopWidgets::SetEnabled(bool on)
         if (KillTimer(host_, kSaveTimer))
             Save(); // typing not saved yet
         Clear();
+        UpdateSources();
         ParkTopmostFloor();
         Log(L"widgets: off");
     }
 }
 
-void DesktopWidgets::SetMonitor(HMONITOR monitor, bool refresh)
+void DesktopWidgets::ClearAddTarget()
 {
-    if (monitor == monitor_ && !refresh)
-        return;
-    monitor_ = monitor;
-    if (enabled_) {
-        RefitToGrid(false);
-        Restack();
-    }
+    addTargetDisplay_.clear();
+    addTargetWindow_ = nullptr;
 }
 
 void DesktopWidgets::OnShellRestart()
@@ -332,29 +357,20 @@ void DesktopWidgets::SetOnRight(bool onRight)
         RefitToGrid(true);
 }
 
-void DesktopWidgets::SetStageSide(int side)
-{
-    if (side == stageSide_)
-        return;
-    stageSide_ = side;
-    if (enabled_)
-        RefitToGrid(true);
-}
-
-void DesktopWidgets::SetBarEdge(BarEdge edge)
-{
-    if (edge == barEdge_)
-        return;
-    barEdge_ = edge;
-    if (enabled_)
-        RefitToGrid(true);
-}
-
 // ---- windows -----------------------------------------------------------------
 
-DesktopWidgets::Widget& DesktopWidgets::Create(WidgetKind kind, WidgetSize size, int col, int row)
+DesktopWidgets::Widget& DesktopWidgets::Create(WidgetKind kind, WidgetSize size, int col, int row, const std::wstring& display)
 {
-    widgets_.push_back(std::make_unique<Widget>(Widget{kind, size, col, row, 0, col, row, false}));
+    Widget w;
+    w.kind = kind;
+    w.size = size;
+    w.col = col;
+    w.row = row;
+    w.savedCol = col;
+    w.savedRow = row;
+    w.display = display;
+    w.displayActive = IsDisplayActive(display);
+    widgets_.push_back(std::make_unique<Widget>(std::move(w)));
     return *widgets_.back();
 }
 
@@ -363,37 +379,42 @@ bool DesktopWidgets::Has(const Widget* w) const
     return std::ranges::any_of(widgets_, [&](const auto& p) { return p.get() == w; });
 }
 
+void DesktopWidgets::BuildWidget(Widget& w)
+{
+    if (w.surface || !w.displayActive)
+        return;
+    // All widget surfaces stay WS_EX_NOACTIVATE; inline editing routes keyboard/IME via editHost_.
+    w.surface = std::make_unique<Surface>(instance_, L"Atrium Widget", false, 14.f, true);
+    w.surface->SetRadius(kWidgetRadius);
+    w.surface->SetMaterial(MaterialSurface::Widgets);
+    w.surface->SetGlassless(material_ == WidgetMaterial::Color); // its own face, no glass under it
+    w.surface->paint = [this, &w](Canvas& c) { Paint(w, c); };
+    w.surface->message = [this, &w](UINT m, WPARAM wp2, LPARAM lp, LRESULT& r) { return Message(w, m, wp2, lp, r); };
+    if (w.kind == WidgetKind::DeskFiles || w.kind == WidgetKind::DeskApps)
+        AttachDropTarget(w);
+    Place(w, false);
+    if (w.kind == WidgetKind::Photos && !w.overflowHidden)
+        LoadPhoto(w, true);
+}
+
 void DesktopWidgets::Build()
 {
-    for (auto& wp : widgets_) {
-        Widget& w = *wp;
-        if (w.surface)
-            continue;
-        // All widget surfaces stay WS_EX_NOACTIVATE; inline editing routes keyboard/IME via editHost_.
-        w.surface = std::make_unique<Surface>(instance_, L"Atrium Widget", false, 14.f, true);
-        w.surface->SetRadius(kWidgetRadius);
-        w.surface->SetMaterial(MaterialSurface::Widgets);
-        w.surface->SetGlassless(material_ == WidgetMaterial::Color); // its own face, no glass under it
-        w.surface->paint = [this, &w](Canvas& c) { Paint(w, c); };
-        w.surface->message = [this, &w](UINT m, WPARAM wp2, LPARAM lp, LRESULT& r) { return Message(w, m, wp2, lp, r); };
-        if (w.kind == WidgetKind::DeskFiles || w.kind == WidgetKind::DeskApps)
-            AttachDropTarget(w);
-        Place(w, false);
-        if (w.kind == WidgetKind::Photos && !w.overflowHidden)
-            LoadPhoto(w, true);
-    }
+    for (auto& wp : widgets_)
+        BuildWidget(*wp);
 }
 
 void DesktopWidgets::Clear()
 {
     EndAnyEdit();
     DestroyEditHost();
+    ClearAddTarget();
     for (auto& w : widgets_) {
         DetachDropTarget(*w);
         if (w->surface)
             w->surface->Hide(false);
     }
     widgets_.clear();
+    seededDisplays_.clear();
 }
 
 void DesktopWidgets::AttachDropTarget(Widget& w)
@@ -439,15 +460,19 @@ void DesktopWidgets::OnShelfDropFiles(Widget* w, const std::vector<std::wstring>
 
 void DesktopWidgets::Place(Widget& w, bool glide)
 {
-    if (!w.surface)
-        return;
-    if (w.overflowHidden) {
+    const WidgetDisplay* display = w.displayActive ? FindActiveDisplay(w.display) : nullptr;
+    if (!display || w.overflowHidden) {
+        if (w.content.editing)
+            EndEdit(w, false);
         w.glideMs = 0;
-        if (w.surface->Visible())
+        w.shadow = {};
+        if (w.surface && w.surface->Visible())
             w.surface->Hide(false);
         return;
     }
-    RECT to = CellRect(w.col, w.row, w.size);
+    if (!w.surface)
+        return;
+    RECT to = WidgetDisplayCellRect(*display, w.col, w.row, w.size, onRight_);
     if (!w.surface->Visible()) {
         w.surface->Show(to, false, POINT{(to.left + to.right) / 2, (to.top + to.bottom) / 2}, true);
         Restack();
@@ -470,29 +495,50 @@ void DesktopWidgets::Place(Widget& w, bool glide)
 
 void DesktopWidgets::RefitToGrid(bool glide)
 {
-    std::vector<WidgetGridSlot> slots;
-    slots.reserve(widgets_.size());
-    for (const auto& w : widgets_)
-        slots.push_back({w->size, w->savedCol, w->savedRow, w->col, w->row, w->overflowHidden});
-    RefitWidgetGrid(slots, Cols(), Rows());
     bool anyRestored = false;
-    bool overflowChanged = false;
-    for (size_t i = 0; i < widgets_.size(); ++i) {
-        Widget& w = *widgets_[i];
-        const bool wasHidden = w.overflowHidden;
-        w.col = slots[i].col;
-        w.row = slots[i].row;
-        w.overflowHidden = slots[i].overflowHidden;
-        if (wasHidden != w.overflowHidden)
-            overflowChanged = true;
-        if (wasHidden && !w.overflowHidden) {
-            anyRestored = true;
-            if (w.kind == WidgetKind::Photos && !w.content.image && w.surface)
-                LoadPhoto(w, true);
+    bool visibilityChanged = false;
+    for (auto& wp : widgets_) {
+        Widget& w = *wp;
+        if (!IsDisplayActive(w.display)) {
+            if (w.displayActive && !w.overflowHidden)
+                visibilityChanged = true;
+            w.displayActive = false;
+            Place(w, false);
         }
-        Place(w, glide && !wasHidden);
     }
-    if (overflowChanged)
+    for (const WidgetDisplay& display : displays_) {
+        if (!IsDisplayActive(display.id))
+            continue;
+        std::vector<size_t> indices;
+        std::vector<WidgetGridSlot> slots;
+        for (size_t i = 0; i < widgets_.size(); ++i) {
+            if (widgets_[i]->display != display.id)
+                continue;
+            indices.push_back(i);
+            slots.push_back({widgets_[i]->size, widgets_[i]->savedCol, widgets_[i]->savedRow, widgets_[i]->col, widgets_[i]->row, widgets_[i]->overflowHidden});
+        }
+        RefitWidgetGrid(slots, WidgetDisplayCols(display), WidgetDisplayRows(display));
+        for (size_t k = 0; k < indices.size(); ++k) {
+            Widget& w = *widgets_[indices[k]];
+            const bool wasVisible = w.displayActive && !w.overflowHidden;
+            w.displayActive = true;
+            w.col = slots[k].col;
+            w.row = slots[k].row;
+            w.overflowHidden = slots[k].overflowHidden;
+            const bool nowVisible = !w.overflowHidden;
+            if (wasVisible != nowVisible)
+                visibilityChanged = true;
+            if (!wasVisible && nowVisible) {
+                anyRestored = true;
+                if (enabled_ && !w.surface)
+                    BuildWidget(w);
+                else if (w.kind == WidgetKind::Photos && !w.content.image && w.surface)
+                    LoadPhoto(w, true);
+            }
+            Place(w, glide && wasVisible);
+        }
+    }
+    if (visibilityChanged)
         Tick();
     if (anyRestored)
         Restack();
@@ -522,16 +568,36 @@ void DesktopWidgets::Glide()
         KillTimer(host_, kGlideTimer);
 }
 
-bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size)
+bool DesktopWidgets::Add(WidgetKind kind, WidgetSize size, const std::wstring& displayId)
 {
+    EnsureDisplays();
+    std::wstring targetId = displayId;
+    if (targetId.empty() && !addTargetDisplay_.empty()) {
+        if ((!addTargetWindow_ || IsWindow(addTargetWindow_)) && IsDisplayActive(addTargetDisplay_)) {
+            if (!addTargetWindow_)
+                addTargetWindow_ = GetForegroundWindow();
+            targetId = addTargetDisplay_;
+        } else {
+            ClearAddTarget();
+        }
+    }
+    if (targetId.empty())
+        targetId = desktopDisplayId_;
+    const WidgetDisplay* target = FindActiveDisplay(targetId);
+    if (!target)
+        target = FindActiveDisplay(desktopDisplayId_);
+    if (!target)
+        return false;
     if (!WidgetSupports(kind, size))
         size = DefaultWidgetSize(kind);
     int c = 0, r = 0;
-    if (!FreeCellNear(0, 0, size, nullptr, c, r)) {
+    if (!FreeCellNear(*target, 0, 0, size, nullptr, c, r)) {
         Log(L"widgets: no room for another");
         return false;
     }
-    Create(kind, size, c, r);
+    Create(kind, size, c, r, target->id);
+    if (std::ranges::find(seededDisplays_, target->id) == seededDisplays_.end())
+        seededDisplays_.push_back(target->id);
     if (enabled_)
         Build();
     Save();
@@ -563,8 +629,11 @@ void DesktopWidgets::Resize(Widget& w, WidgetSize size)
 {
     if (w.size == size || !WidgetSupports(w.kind, size))
         return;
+    const WidgetDisplay* display = FindActiveDisplay(w.display);
+    if (!display)
+        return;
     int c = w.col, r = w.row;
-    if (!Fits(c, r, size, &w) && !FreeCellNear(float(c), float(r), size, &w, c, r))
+    if (!Fits(*display, c, r, size, &w) && !FreeCellNear(*display, float(c), float(r), size, &w, c, r))
         return;
     w.size = size;
     w.col = c;
@@ -604,6 +673,7 @@ void CALLBACK DesktopWidgets::OnWinEvent(HWINEVENTHOOK, DWORD event, HWND h, LON
     const bool clickThrough = (ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED);
     if (!ShouldWidgetWinEventTriggerRestack(event, isOurs, topmost, toolwindow, owned, clickThrough, g_widgets->wasShowDesktop_))
         return;
+    g_widgets->safetyDirty_ = true;
     if (!g_widgets->restackPosted_) {
         g_widgets->restackPosted_ = true; // a burst of events, one restack right after it
         PostMessageW(g_widgets->host_, WM_WIDGET_RESTACK, 0, 0);
@@ -654,20 +724,42 @@ void DesktopWidgets::Restack()
     if (!enabled_ || widgets_.empty())
         return;
     zMoving_ = true;
-    MONITORINFO mi{sizeof(mi)};
-    if (!monitor_ || !GetMonitorInfoW(monitor_, &mi))
-        GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
     std::vector<HWND> hwnds;
-    for (auto& w : widgets_)
-        if (w->surface && w->surface->Visible())
-            hwnds.push_back(w->surface->Hwnd());
+    RECT unionRect{};
+    bool haveRect = false;
+    for (auto& w : widgets_) {
+        if (!ShouldStayVisible(*w))
+            continue;
+        hwnds.push_back(w->surface->Hwnd());
+        if (const WidgetDisplay* d = FindDisplay(w->display)) {
+            RECT b = d->bounds;
+            if (IsRectEmpty(&b) && d->monitor) {
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(d->monitor, &mi))
+                    b = mi.rcMonitor;
+            }
+            if (!IsRectEmpty(&b)) {
+                if (!haveRect) {
+                    unionRect = b;
+                    haveRect = true;
+                } else {
+                    UnionRect(&unionRect, &unionRect, &b);
+                }
+            }
+        }
+    }
     if (hwnds.empty()) {
         zMoving_ = false;
         return;
     }
+    if (!haveRect) {
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+        unionRect = mi.rcMonitor;
+    }
     HWND fg = GetForegroundWindow();
-    const WidgetStackPlan plan = ComputeWidgetStackPlan(CollectStackSnapshot(hwnds, zSentinel_), mi.rcMonitor, fg ? GetAncestor(fg, GA_ROOT) : nullptr,
-                                                        fg && IsOurs(fg), wasShowDesktop_);
+    const WidgetStackPlan plan =
+        ComputeWidgetStackPlan(CollectStackSnapshot(hwnds, zSentinel_), unionRect, fg ? GetAncestor(fg, GA_ROOT) : nullptr, fg && IsOurs(fg), wasShowDesktop_);
     const bool transition = plan.showDesktop != wasShowDesktop_;
     wasShowDesktop_ = plan.showDesktop;
     if (transition)
@@ -675,6 +767,11 @@ void DesktopWidgets::Restack()
     DWORD swpErr = 0;
     bool restoredVisibility = false;
     ApplyWidgetZOrder(hwnds, plan, topmostFloor_, swpErr, &restoredVisibility);
+    if (restoredVisibility) {
+        for (auto& w : widgets_)
+            if (ShouldStayVisible(*w))
+                w->surface->Invalidate();
+    }
     if (transition || plan.showDesktop || swpErr != 0 || restoredVisibility)
         LogRestackAnomaly(plan, fg, swpErr, transition, restoredVisibility);
     if (!plan.desktopRaised && !plan.sentinelAtBottom)
@@ -686,11 +783,15 @@ void DesktopWidgets::OnDisplayChanged()
 {
     if (!enabled_)
         return;
-    MONITORINFO mi{sizeof(mi)};
-    if (!monitor_ || !GetMonitorInfoW(monitor_, &mi)) {
-        monitor_ = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-        Log(L"widgets: display missing; falling back to primary %p", monitor_);
+    const auto connected = ConnectedDisplays();
+    std::vector<WidgetDisplay> updated;
+    updated.reserve(connected.size());
+    for (const DisplayInfo& d : connected) {
+        if (const WidgetDisplay* prev = FindDisplay(d.id))
+            updated.push_back({d.id, d.monitor, d.bounds, d.work, d.primary, prev->stageSide, prev->barEdge, 0.f});
     }
+    if (!updated.empty())
+        displays_ = std::move(updated);
     RefitToGrid(false);
     Restack();
 }
@@ -713,7 +814,11 @@ void DesktopWidgets::OnHostTimer(WPARAM timerId)
 {
     switch (timerId) {
     case kTickTimer: Tick(); break;
-    case kSafetyTimer: Restack(); break;
+    case kSafetyTimer:
+        if (std::exchange(safetyDirty_, false) || wasShowDesktop_ ||
+            std::ranges::any_of(widgets_, [this](const auto& w) { return NeedsVisibilityRestore(*w); }))
+            Restack();
+        break;
     case kRestackFollowupTimer:
         if (restackFollowupStage_ == 1) {
             restackFollowupStage_ = 2;
@@ -725,6 +830,7 @@ void DesktopWidgets::OnHostTimer(WPARAM timerId)
         Restack();
         break;
     case kGlideTimer: Glide(); break;
+    case kShelfDragTimer: ShelfDragTick(); break;
     case kSaveTimer:
         KillTimer(host_, kSaveTimer);
         Save();
@@ -753,7 +859,7 @@ void DesktopWidgets::OnPhotoReady(LPARAM lp)
 void DesktopWidgets::InvalidateKind(WidgetKind kind)
 {
     for (auto& wd : widgets_)
-        if (wd->kind == kind && wd->surface)
+        if (wd->kind == kind && wd->displayActive && !wd->overflowHidden && wd->surface)
             wd->surface->Invalidate();
 }
 
@@ -811,32 +917,35 @@ LRESULT CALLBACK DesktopWidgets::HostProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 void DesktopWidgets::Tick()
 {
+    if (addTargetWindow_ && !IsWindow(addTargetWindow_))
+        ClearAddTarget();
+    auto active = [](const auto& w) { return w->displayActive && !w->overflowHidden; };
     SYSTEMTIME t = ResolveWidgetClockTime();
     bool minute = t.wMinute != lastMinute_;
     lastMinute_ = t.wMinute;
     if ((minute || t.wSecond % 30 == 0) && onStatusRequest)
         onStatusRequest();
-    bool sample = t.wSecond % 2 == 0 && std::ranges::any_of(widgets_, [](const auto& w) { return !w->overflowHidden && w->kind == WidgetKind::System; });
+    bool sample = t.wSecond % 2 == 0 && std::ranges::any_of(widgets_, [&](const auto& w) { return active(w) && w->kind == WidgetKind::System; });
     if (sample)
         SampleSystem();
     ULONGLONG now = GetTickCount64();
     // The forecast is fetched while a weather widget shows (or a clock needs UTC offset for a custom city).
     const bool needWeather = std::ranges::any_of(widgets_, [&](const auto& w) {
-        return !w->overflowHidden && (w->kind == WidgetKind::Weather ||
-                                      (location_.manual && location_.timezone.empty() && (w->kind == WidgetKind::Clock || w->kind == WidgetKind::Digital)));
+        return active(w) && (w->kind == WidgetKind::Weather ||
+                             (location_.manual && location_.timezone.empty() && (w->kind == WidgetKind::Clock || w->kind == WidgetKind::Digital)));
     });
     weather_->SetActive(needWeather);
     // The Bluetooth batteries are read while a Bluetooth widget is.
-    bluetooth_->SetActive(std::ranges::any_of(widgets_, [](const auto& w) { return !w->overflowHidden && w->kind == WidgetKind::Bluetooth; }));
+    bluetooth_->SetActive(std::ranges::any_of(widgets_, [&](const auto& w) { return active(w) && w->kind == WidgetKind::Bluetooth; }));
     // The link's rates and the minute of them behind them, once a second while a network widget is up.
     UpdateSources();
     const bool playing = mediaSnap_.active && mediaSnap_.state == MediaPlaybackState::Playing;
-    const bool watching = std::ranges::any_of(widgets_, [](const auto& w) { return !w->overflowHidden && w->kind == WidgetKind::Network; });
+    const bool watching = std::ranges::any_of(widgets_, [&](const auto& w) { return active(w) && w->kind == WidgetKind::Network; });
     network_->SetActive(watching);
     if (watching)
         network_->Sample();
     for (auto& w : widgets_) {
-        if (!w->surface || w->overflowHidden)
+        if (!w->surface || !active(w))
             continue;
         if (w->kind == WidgetKind::Clock || (minute && WidgetNeedsMinuteRefresh(w->kind)) || (sample && w->kind == WidgetKind::System) ||
             (watching && w->kind == WidgetKind::Network) || (playing && w->kind == WidgetKind::Music))
@@ -849,7 +958,7 @@ void DesktopWidgets::Tick()
 void DesktopWidgets::UpdateSources()
 {
     auto shows = [&](WidgetKind kind) {
-        return enabled_ && std::ranges::any_of(widgets_, [&](const auto& w) { return !w->overflowHidden && w->kind == kind; });
+        return enabled_ && std::ranges::any_of(widgets_, [&](const auto& w) { return w->displayActive && !w->overflowHidden && w->kind == kind; });
     };
     if (shows(WidgetKind::Music) && !media_) {
         // The player's level, sampled as for the bar's entry: the bars move with it, and wake after a quiet.
@@ -868,11 +977,11 @@ void DesktopWidgets::UpdateSources()
         mediaSnap_ = {};
         world_.media = nullptr;
     }
-    // The organizers' icons at the size the larger boxes draw them, on this display, and what was added to them.
-    shelf_->SetActive(shows(WidgetKind::DeskFiles) || shows(WidgetKind::DeskApps), int(std::lround(52 * Scale())));
+    // The organizers' icons at the size the larger boxes draw them, on the highest-DPI active display, and what was added to them.
+    shelf_->SetActive(shows(WidgetKind::DeskFiles) || shows(WidgetKind::DeskApps), int(std::lround(52 * MaxActiveScale())));
     std::vector<ShelfPin> pins;
     for (const auto& w : widgets_)
-        if (w->kind == WidgetKind::DeskFiles || w->kind == WidgetKind::DeskApps)
+        if (w->displayActive && !w->overflowHidden && (w->kind == WidgetKind::DeskFiles || w->kind == WidgetKind::DeskApps))
             pins.insert(pins.end(), w->content.pins.begin(), w->content.pins.end());
     shelf_->SetPins(std::move(pins));
 }
@@ -888,6 +997,9 @@ void DesktopWidgets::OnMedia(LPARAM lp)
     world_.media = &mediaSnap_;
     if (mediaSnap_.artworkVersion != mediaArtVersion_) {
         mediaArtVersion_ = mediaSnap_.artworkVersion;
+        for (auto& w : widgets_)
+            if (w->kind == WidgetKind::Music && w->surface)
+                w->surface->ForgetImage(L"wm|art");
         world_.mediaArt = mediaSnap_.artwork && !mediaSnap_.artwork->Empty() ? RoundArtwork(*mediaSnap_.artwork, 12.f / 52.f) : IconImage{};
         world_.mediaArtVersion = mediaArtVersion_;
         world_.mediaTint = mediaSnap_.artwork && !mediaSnap_.artwork->Empty() ? ArtworkTint(*mediaSnap_.artwork) : std::nullopt;
@@ -927,51 +1039,43 @@ void DesktopWidgets::SampleSystem()
 
 // ---- painting ------------------------------------------------------------------
 
-// Without glass there is no glass shadow: a soft one of its own in the margin, a little lower
-// than the face, as under macOS's widgets. Only around the face (it is opaque, and already drawn).
-void DesktopWidgets::PaintShadow(Canvas& c, D2D1_RECT_F face)
+// Without glass there is no glass shadow: a soft one of its own in the margin, drawn behind
+// the opaque rounded face via DESTINATION_OVER so the opaque face occludes the interior.
+void DesktopWidgets::PaintShadow(Widget& w, Canvas& c, D2D1_RECT_F face)
 {
     ID2D1DeviceContext* d2d = c.D2D();
-    winrt::com_ptr<ID2D1Factory> factory;
-    d2d->GetFactory(factory.put());
-    if (!factory)
-        return;
-    if (shadowFactory_.get() != factory.get()) {
-        shadowRings_.clear();
-        shadowFactory_.copy_from(factory.get());
-    }
-    const D2D1_RECT_F px = c.Px(face);
-    const float r = kWidgetRadius * c.scale, room = 14 * c.scale;
-    const int lQ = int(std::lround(px.left * 4.f)), tQ = int(std::lround(px.top * 4.f));
-    const int rQ = int(std::lround(px.right * 4.f)), bQ = int(std::lround(px.bottom * 4.f));
-    const int radQ = int(std::lround(r * 4.f)), roomQ = int(std::lround(room * 4.f));
-    ID2D1PathGeometry* cached = nullptr;
-    for (auto& e : shadowRings_) {
-        if (e.lQ == lQ && e.tQ == tQ && e.rQ == rQ && e.bQ == bQ && e.radQ == radQ && e.roomQ == roomQ) {
-            e.lastUsed = ++shadowStamp_;
-            cached = e.ring.get();
-            break;
-        }
-    }
-    if (!cached) {
-        winrt::com_ptr<ID2D1RectangleGeometry> outer;
-        winrt::com_ptr<ID2D1RoundedRectangleGeometry> inner;
-        winrt::com_ptr<ID2D1PathGeometry> ring;
-        winrt::com_ptr<ID2D1GeometrySink> sink;
-        const D2D1_RECT_F qx = D2D1::RectF(float(lQ) / 4.f, float(tQ) / 4.f, float(rQ) / 4.f, float(bQ) / 4.f);
-        const float qr = float(radQ) / 4.f, qroom = float(roomQ) / 4.f;
-        if (FAILED(factory->CreateRectangleGeometry(D2D1::RectF(qx.left - qroom, qx.top - qroom, qx.right + qroom, qx.bottom + qroom), outer.put())) ||
-            FAILED(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(qx, qr, qr), inner.put())) || FAILED(factory->CreatePathGeometry(ring.put())) ||
-            FAILED(ring->Open(sink.put())) || FAILED(outer->CombineWithGeometry(inner.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.get())) ||
-            FAILED(sink->Close()))
+    winrt::com_ptr<ID2D1Device> dev;
+    d2d->GetDevice(dev.put());
+    const float fw = face.right - face.left, fh = face.bottom - face.top;
+    auto& entry = w.shadow;
+    if (!entry.shadow || entry.device.get() != dev.get() || entry.w != fw || entry.h != fh || entry.scale != c.scale) {
+        entry = {};
+        winrt::com_ptr<ID2D1CommandList> shadow;
+        winrt::com_ptr<ID2D1SolidColorBrush> brush;
+        if (FAILED(d2d->CreateCommandList(shadow.put())) || FAILED(d2d->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.018f), brush.put())))
             return;
-        cached = InsertLru(shadowRings_, 16, ShadowRingEntry{lQ, tQ, rQ, bQ, radQ, roomQ, std::move(ring), 0}, ++shadowStamp_).ring.get();
+        winrt::com_ptr<ID2D1Image> target;
+        D2D1_MATRIX_3X2_F transform{};
+        d2d->GetTarget(target.put());
+        d2d->GetTransform(&transform);
+        d2d->SetTarget(shadow.get());
+        d2d->SetTransform(D2D1::Matrix3x2F::Identity());
+        for (int i = 9; i >= 1; --i) {
+            const D2D1_RECT_F px = c.Px(D2D1::RectF(face.left - float(i), face.top - float(i) + 2, face.right + float(i), face.bottom + float(i) + 2));
+            const float r = (kWidgetRadius + float(i)) * c.scale;
+            d2d->FillRoundedRectangle(D2D1::RoundedRect(px, r, r), brush.get());
+        }
+        d2d->SetTarget(target.get());
+        d2d->SetTransform(transform);
+        if (FAILED(shadow->Close()))
+            return;
+        entry.device = std::move(dev);
+        entry.shadow = std::move(shadow);
+        entry.w = fw;
+        entry.h = fh;
+        entry.scale = c.scale;
     }
-    d2d->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), cached), nullptr);
-    for (int i = 9; i >= 1; --i)
-        c.Fill(D2D1::RectF(face.left - float(i), face.top - float(i) + 2, face.right + float(i), face.bottom + float(i) + 2), kWidgetRadius + float(i),
-               D2D1::ColorF(0, 0, 0, 0.018f));
-    d2d->PopLayer();
+    d2d->DrawImage(entry.shadow.get(), nullptr, nullptr, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_DESTINATION_OVER);
 }
 
 // The bars as the card moves them (MusicBars), frame by frame while they move; settled while the
@@ -1027,8 +1131,10 @@ void DesktopWidgets::Paint(Widget& w, Canvas& c)
     if (w.kind == WidgetKind::Music)
         StepBars(w, c);
     const float scrollTo = w.content.scroll;
-    if (w.kind == WidgetKind::DeskFiles || w.kind == WidgetKind::DeskApps)
+    if (w.kind == WidgetKind::DeskFiles || w.kind == WidgetKind::DeskApps) {
+        PruneWidgetShelfKeys(w.shelfKeys, *w.surface, w.kind, w.content, world_);
         w.content.scroll = GlideScroll(w, c);
+    }
     PaintWidget(c, w.kind, w.size, material_, w.content, world_, w.hits);
     w.content.scroll = scrollTo;
     if ((w.hover || w.resizing) && !w.dragging && Resizable(w.kind)) {
@@ -1040,7 +1146,7 @@ void DesktopWidgets::Paint(Widget& w, Canvas& c)
     c.Unclip();
     c.MaskRounded(bounds, kWidgetRadius);
     if (material_ == WidgetMaterial::Color)
-        PaintShadow(c, bounds);
+        PaintShadow(w, c, bounds);
     if (w.content.editing)
         PlaceImeWindow(w);
 }

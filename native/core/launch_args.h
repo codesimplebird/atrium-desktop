@@ -26,7 +26,6 @@ struct CoreLaunchOptions {
     bool desktopAgent = false;
     DWORD desktopAgentCorePid = 0;
     uint64_t desktopAgentGeneration = 0;
-    std::wstring desktopAgentNonce;
 };
 
 namespace detail {
@@ -61,12 +60,6 @@ inline bool TryParseUint64(const std::wstring& token, uint64_t& out)
     return false;
 }
 
-inline bool IsValidHexToken(std::wstring_view token)
-{
-    return !token.empty() && token.size() <= 64 &&
-           std::ranges::all_of(token, [](wchar_t ch) { return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f') || (ch >= L'A' && ch <= L'F'); });
-}
-
 inline bool TryParseValueOption(const std::vector<std::wstring>& args, size_t& i, CoreLaunchOptions& options)
 {
     const std::wstring& arg = args[i];
@@ -99,15 +92,6 @@ inline bool TryParseValueOption(const std::vector<std::wstring>& args, size_t& i
             ++i;
         return true;
     }
-    if (arg == L"--agent-nonce") {
-        options.desktopAgentNonce.clear();
-        if (i + 1 < args.size()) {
-            const std::wstring& value = args[++i];
-            if (IsValidHexToken(value))
-                options.desktopAgentNonce = value;
-        }
-        return true;
-    }
     return false;
 }
 
@@ -132,6 +116,14 @@ inline CoreLaunchOptions ParseCoreLaunchOptions(const std::vector<std::wstring>&
     return options;
 }
 
+inline bool IsValidSettingsPageId(std::wstring_view page)
+{
+    if (page.empty() || page.size() > 32)
+        return false;
+    return std::ranges::all_of(
+        page, [](wchar_t ch) { return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') || ch == L'_' || ch == L'-'; });
+}
+
 inline std::wstring FormatSettingsLaunchArgs(const wchar_t* page, const std::wstring& devDataDirArgs)
 {
     std::wstring_view extra(devDataDirArgs);
@@ -140,7 +132,7 @@ inline std::wstring FormatSettingsLaunchArgs(const wchar_t* page, const std::wst
     while (!extra.empty() && extra.back() == L' ')
         extra.remove_suffix(1);
     std::wstring result;
-    if (page && *page) {
+    if (page && IsValidSettingsPageId(page)) {
         result = L"--page ";
         result += page;
     }

@@ -36,6 +36,26 @@ Require(parsed.NearEnter == 40 && parsed.NearLeave == 4,
 Require(BarSettings.FromJson(JsonNode.Parse("""{"nearLeave":4}""")!.AsObject(), new()).NearLeave == 4,
     "A partial four-DIP leave update must not be replaced with the default forty-eight.");
 Require(BarSettings.FromJson([], new()).SameAs(new()), "Old files must receive display defaults.");
+var legacySpotlight = BarSettings.FromJson(new JsonObject { ["spotlight"] = false }, new());
+Require(!legacySpotlight.Spotlight && legacySpotlight.ShowSpotlight && !legacySpotlight.SpotlightOnTaskbar,
+    "Upgrades must keep disabled Spotlight shortcuts off.");
+foreach (string shortcut in new[] { "alt+space", "ctrl+space", "off" })
+{
+    var search = new BarSettings { Spotlight = true, ShowSpotlight = false, SpotlightShortcut = shortcut };
+    var restored = BarSettings.FromJson(search.ToJson(), new());
+    Require(restored.Spotlight && !restored.SpotlightOnTaskbar && restored.SpotlightShortcut == shortcut,
+        "Hiding the Spotlight taskbar icon must preserve the shortcut.");
+}
+var disabledLaunchpad = BarSettings.FromJson(new JsonObject { ["launchpad"] = false }, new());
+Require(!disabledLaunchpad.Launchpad && disabledLaunchpad.ShowLaunchpad && !disabledLaunchpad.LaunchpadOnTaskbar,
+    "Disabling Launchpad must hide its taskbar entry while preserving the taskbar preference.");
+foreach (string shortcut in new[] { "alt+backquote", "alt+l", "off" })
+{
+    var lp = new BarSettings { Launchpad = true, ShowLaunchpad = false, LaunchpadShortcut = shortcut };
+    var restored = BarSettings.FromJson(lp.ToJson(), new());
+    Require(restored.Launchpad && !restored.LaunchpadOnTaskbar && restored.LaunchpadShortcut == shortcut,
+        "Hiding the Launchpad taskbar icon must preserve the shortcut.");
+}
 Require(new BarSettings().ImeStatus, "The input method status is on by default.");
 var imeOff = BarSettings.FromJson(JsonNode.Parse("""{"imeStatus":false}""")!.AsObject(), new());
 Require(!imeOff.ImeStatus && !new BarSettings().SameAs(imeOff) && !BarSettings.FromJson(imeOff.ToJson(), new()).ImeStatus,
@@ -189,6 +209,24 @@ Require(!parsed.TrayHost && !BarSettings.FromJson(parsed.ToJson(), new()).TrayHo
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"remoteVisible":true}""")!.AsObject(), new());
 Require(parsed.RemoteVisible && BarSettings.FromJson(parsed.ToJson(), new()).RemoteVisible && !new BarSettings().SameAs(parsed),
     "Remote-control mode must survive a round trip and mark the settings dirty.");
+Require(BarSettings.FromJson([], new()).MenuBarMonochrome, "Existing settings keep monochrome app icons.");
+var originalColors = new BarSettings { MenuBarMonochrome = false };
+Require(!originalColors.SameAs(new BarSettings()) && BarSettings.FromJson(originalColors.ToJson(), new()).SameAs(originalColors),
+    "Original menu bar icon colors mark the settings dirty and survive saving.");
+Require(!BarSettings.FromJson([], originalColors).MenuBarMonochrome, "Partial updates retain the menu bar icon choice.");
+Require(new BarSettings() is { RemoteAuto: true, RemoteVisible: false }, "Default to automatic remote compatibility.");
+foreach (string legacy in new[] { """{"rustDeskAuto":true}""", """{"uuAuto":true}""" })
+    Require(BarSettings.FromJson(JsonNode.Parse(legacy)!.AsObject(), new() { RemoteAuto = false }).RemoteAuto, "Migrate both detectors.");
+parsed = BarSettings.FromJson(JsonNode.Parse("""{"rustDeskAuto":false,"uuAuto":false}""")!.AsObject(), new());
+Require(!parsed.RemoteAuto && !parsed.RemoteVisible, "Preserve explicit off.");
+for (int bits = 0; bits < 4; bits++)
+{
+    var choice = new BarSettings { RemoteVisible = (bits & 1) != 0, RemoteAuto = (bits & 2) != 0 };
+    Require(BarSettings.FromJson(choice.ToJson(), new()).SameAs(choice), "Remote preferences round trip.");
+    var changed = BarSettings.FromJson(choice.ToJson(), new());
+    changed.RemoteAuto = !choice.RemoteAuto;
+    Require(!choice.SameAs(changed), "Track remote auto changes.");
+}
 parsed = BarSettings.FromJson(JsonNode.Parse("""{"showClockSeconds":true}""")!.AsObject(), new());
 Require(parsed.ShowClockSeconds && parsed.ShowClock &&
         BarSettings.FromJson(parsed.ToJson(), new()).SameAs(parsed) && !new BarSettings().SameAs(parsed),
@@ -239,6 +277,7 @@ foreach (var edit in new Action<BarSettings>[]
 {
     s => s.DockDisplayMode = "fixed", s => s.DockDisplayDelay += 50, s => s.DockDisplay += "other",
     s => s.DesktopDisplay += "other", s => s.StageDisplayMode = "all", s => s.StageOuterEdge = true,
+    s => s.ShowSpotlight = !s.ShowSpotlight,
     s => s.TaskbarApps = "all", s => s.NotifyPlacement = "dock",
     s => s.NotifyFullscreen = true, s => s.NotifyAlways = true, s => s.NotifyTimeout = 15, s => s.TaskbarRightPrimaryOnly = false,
     s => s.HoverRise = true, s => s.NearEnter += 2, s => s.NearLeave += 2,
@@ -349,7 +388,8 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
     Require(stackFiles.FolderStackFiles.SequenceEqual([@"C:\Docs\Plan.pdf", @"D:\Notes.txt"]),
         "Folder stack files must deduplicate paths case-insensitively.");
     var extrasDefault = new BarSettings();
-    Require(extrasDefault.ShowLaunchpad && extrasDefault.LaunchpadMaterial == "bar" &&
+    Require(extrasDefault.Launchpad && extrasDefault.ShowLaunchpad && extrasDefault.LaunchpadOnTaskbar &&
+            extrasDefault.LaunchpadMaterial == "bar" &&
             extrasDefault.LaunchpadLayout == "window" && !extrasDefault.LaunchpadHideLabels &&
             extrasDefault.ShowNowPlaying && extrasDefault.NowPlayingShowPaused &&
             extrasDefault.NowPlayingMotion == "normal" && extrasDefault.NowPlayingRhythm == "live" && extrasDefault.NowPlayingAppMode == "all" &&
@@ -359,6 +399,7 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
         "Extras settings must have expected defaults.");
     var extrasCustom = new BarSettings
     {
+        Launchpad = false,
         ShowLaunchpad = false,
         LaunchpadMaterial = "tint",
         LaunchpadLayout = "fullscreen",
@@ -389,7 +430,7 @@ Require(new PinnedApp("Explorer", "", "", "Microsoft.Windows.Explorer").AllowsMu
         "null must return a surface to the global material; a patch without its key must keep it.");
     foreach (var edit in new Action<BarSettings>[]
     {
-        s => s.ShowLaunchpad = false, s => s.LaunchpadMaterial = "tint", s => s.LaunchpadLayout = "fullscreen",
+        s => s.Launchpad = false, s => s.ShowLaunchpad = false, s => s.LaunchpadMaterial = "tint", s => s.LaunchpadLayout = "fullscreen",
         s => s.LaunchpadHideLabels = true,
         s => s.ShowNowPlaying = false, s => s.NowPlayingShowPaused = false,
         s => s.NowPlayingMotion = "subtle", s => s.NowPlayingRhythm = "loop", s => s.NowPlayingAppMode = "allow",
@@ -729,6 +770,9 @@ try
     }
     string goodDigest = "sha256:" + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(goodZip)));
     ReleaseValidation.VerifyZipDigest(goodZip, goodDigest);
+    ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, null), "Null digest must throw.");
+    ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, ""), "Empty digest must throw.");
+    ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, "   "), "Whitespace digest must throw.");
     ExpectThrows<IOException>(() => ReleaseValidation.VerifyZipDigest(goodZip, "sha256:0000"), "Digest mismatch must throw.");
     string extractDir = Path.Combine(temp, "out");
     ReleaseValidation.ExtractZipSafely(goodZip, extractDir);
@@ -737,16 +781,36 @@ try
     using (var z = ZipFile.Open(slipZip, ZipArchiveMode.Create))
         z.CreateEntry("../escape.txt");
     ExpectThrows<InvalidDataException>(() => ReleaseValidation.ExtractZipSafely(slipZip, extractDir), "ZipSlip must be rejected.");
+    string manyEntriesZip = Path.Combine(temp, "many.zip");
+    using (var z = ZipFile.Open(manyEntriesZip, ZipArchiveMode.Create))
+        for (int i = 0; i < 5; i++) z.CreateEntry($"f{i}.txt");
+    ExpectThrows<InvalidDataException>(
+        () => ReleaseValidation.ExtractZipSafely(manyEntriesZip, Path.Combine(temp, "out-many"), maxEntries: 4),
+        "Zip exceeding entry cap must be rejected.");
+    string bigZip = Path.Combine(temp, "big.zip");
+    using (var z = ZipFile.Open(bigZip, ZipArchiveMode.Create))
+    {
+        var e = z.CreateEntry("payload.bin");
+        using var s = e.Open();
+        s.Write(new byte[256]);
+    }
+    ExpectThrows<InvalidDataException>(
+        () => ReleaseValidation.ExtractZipSafely(bigZip, Path.Combine(temp, "out-big"), maxTotalUncompressedBytes: 128),
+        "Zip exceeding uncompressed byte cap must be rejected.");
 
     string pkg = Path.Combine(temp, "pkg");
     string coreExe = Path.Combine(pkg, "Atrium.exe");
+    string indexerExe = Path.Combine(pkg, "AtriumIndexer.exe");
     string settingsExe = Path.Combine(pkg, "Settings", "Atrium.Settings.exe");
     string settingsDll = Path.Combine(pkg, "Settings", "Atrium.Settings.dll");
     Directory.CreateDirectory(Path.GetDirectoryName(settingsExe)!);
-    File.WriteAllText(coreExe, ""); File.WriteAllText(settingsExe, ""); File.WriteAllText(settingsDll, "");
+    File.WriteAllText(coreExe, ""); File.WriteAllText(indexerExe, ""); File.WriteAllText(settingsExe, ""); File.WriteAllText(settingsDll, "");
     Version v27 = new(2, 7, 0, 0), v26 = new(2, 6, 0, 0);
     ReleaseValidation.ValidatePackage(pkg, v27, _ => v27);
     ExpectThrows<IOException>(() => ReleaseValidation.ValidatePackage(pkg, v27, _ => v26), "Version mismatch must throw.");
+    File.Delete(indexerExe);
+    ExpectThrows<IOException>(() => ReleaseValidation.ValidatePackage(pkg, v27, _ => v27), "Missing AtriumIndexer.exe must throw.");
+    File.WriteAllText(indexerExe, "");
     File.Delete(settingsDll);
     ExpectThrows<IOException>(() => ReleaseValidation.ValidatePackage(pkg, v27, _ => v27), "Missing Atrium.Settings.dll must throw.");
     File.Delete(coreExe);
@@ -1555,12 +1619,17 @@ finally
 
         Directory.CreateDirectory(Path.Combine(stagedPkg, "Settings"));
         File.WriteAllText(Path.Combine(stagedPkg, "Atrium.exe"), "");
+        File.WriteAllText(Path.Combine(stagedPkg, "AtriumIndexer.exe"), "");
         File.WriteAllText(Path.Combine(stagedPkg, "Settings", "Atrium.Settings.exe"), "");
         File.WriteAllText(Path.Combine(stagedPkg, "Settings", "Atrium.Settings.dll"), "");
         ReleaseValidation.SaveJsonAtomic(updState, new ReleaseInstaller.Prepared("v2.8.0", "2.8.0.0", stagedPkg));
         var validPrepared = ReleaseInstaller.ReadPreparedRecovering(curVer, updCache, updState, updWork, null, _ => nextVer);
         Require(validPrepared != null && validPrepared.Version == "2.8.0.0" && File.Exists(updState),
             "ReadPreparedRecovering must return valid prepared package untouched.");
+        string expectedMutex = @"Local\Atrium.Update.Result." +
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(updCache.ToUpperInvariant())))[..16];
+        Require(ReleaseInstaller.CacheResultMutexName(updCache + Path.DirectorySeparatorChar) == expectedMutex,
+            "CacheResultMutexName must match Update.ps1 SHA-256 prefix over uppercase cache path.");
     }
     finally
     {
@@ -1886,7 +1955,7 @@ finally
                     {
                         FinishOverlapped(notifyPipe, ev, ref ov, ConnectNamedPipe(notifyPipe, ref ov), "ConnectNamedPipe");
                         ev.Reset();
-                        byte[] buf = new byte[64];
+                        byte[] buf = GC.AllocateArray<byte>(64, pinned: true);
                         if (ReadFile(notifyPipe, buf, (uint)buf.Length, out uint immRead, ref ov))
                             sawAnyBytesOnReject = immRead > 0;
                         else if (Marshal.GetLastWin32Error() == 997 /* ERROR_IO_PENDING */ && ev.WaitOne(5000))
@@ -2029,14 +2098,16 @@ internal partial class Program
         {
             FinishOverlapped(pipe, ev, ref ov, ConnectNamedPipe(pipe, ref ov), "ConnectNamedPipe");
             ev.Reset();
-            byte[] buf = new byte[4096];
+            // Overlapped buffers must stay put until completion; P/Invoke only pins for the call.
+            byte[] buf = GC.AllocateArray<byte>(4096, pinned: true);
             uint read = FinishOverlapped(pipe, ev, ref ov, ReadFile(pipe, buf, (uint)buf.Length, out _, ref ov), "ReadFile");
             string actual = Encoding.UTF8.GetString(buf, 0, (int)read);
             if (actual != expectedRequest)
                 throw new InvalidOperationException($"Unexpected pipe request: {actual}");
 
             ev.Reset();
-            byte[] resp = Encoding.UTF8.GetBytes(replyText);
+            byte[] resp = GC.AllocateUninitializedArray<byte>(Encoding.UTF8.GetByteCount(replyText), pinned: true);
+            Encoding.UTF8.GetBytes(replyText, resp);
             uint written = FinishOverlapped(pipe, ev, ref ov, WriteFile(pipe, resp, (uint)resp.Length, out _, ref ov), "WriteFile");
             if (written != resp.Length)
                 throw new InvalidOperationException("Pipe server failed to write full response.");

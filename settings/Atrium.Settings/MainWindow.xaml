@@ -8,7 +8,10 @@
     <!-- Three columns (DESIGN.md §8): the sidebar on the window's material; the workspace (live preview,
          the page's main choices) scrolling on its own; the inspector (the page's other parameters) on the right,
          scrolling on its own. A narrow window folds the inspector under the workspace (OnContentSizeChanged). -->
-    <Grid x:Name="RootGrid">
+    <Grid x:Name="RootGrid" KeyboardAcceleratorPlacementMode="Hidden">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="FocusSettingsSearch" />
+        </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions><RowDefinition Height="56" /><RowDefinition Height="*" /></Grid.RowDefinitions>
         <Grid.ColumnDefinitions><ColumnDefinition Width="256" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
         <!-- Both scrolling columns start below this fixed title bar. -->
@@ -37,7 +40,49 @@
         <!-- The list scrolls under the footer (the core's state, an update), which a gradient mask on the
              list keeps clear (MainWindow.xaml.cs); the mask grows with the footer. -->
         <Grid Grid.Row="1" Padding="12,16,12,0">
-            <Grid x:Name="NavHost">
+            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+            <Border x:Name="SettingsSearchChrome" Margin="0,0,12,12" CornerRadius="16" MinHeight="34"
+                    Background="{ThemeResource CardBrush}" local:ContinuousCorners.Paint="{ThemeResource CardBrush}"
+                    BorderBrush="{ThemeResource CardStrokeBrush}" local:ContinuousCorners.Edge="{ThemeResource CardStrokeBrush}"
+                    BorderThickness="1" local:ContinuousCorners.Enabled="True">
+                <Grid ColumnSpacing="0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon Glyph="&#xE721;" FontSize="13" Margin="12,0,0,0"
+                              Foreground="{ThemeResource InkSecondaryBrush}" VerticalAlignment="Center" IsHitTestVisible="False" />
+                    <TextBox x:Name="SettingsSearch" Grid.Column="1" FontSize="13.5" MinHeight="32" Padding="8,6,8,6"
+                             Background="Transparent" BorderBrush="Transparent" BorderThickness="0" CornerRadius="16"
+                             VerticalContentAlignment="Center"
+                             ScrollViewer.HorizontalScrollMode="Disabled" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                             TextChanged="OnSettingsSearchChanged" KeyDown="OnSettingsSearchKeyDown">
+                        <TextBox.Resources>
+                            <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlElevationBorderBrush" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlElevationBorderFocusedBrush" Color="Transparent" />
+                            <Thickness x:Key="TextControlBorderThemeThickness">0</Thickness>
+                            <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                        </TextBox.Resources>
+                    </TextBox>
+                </Grid>
+            </Border>
+            <Grid x:Name="NavHost" Grid.Row="1">
+                <ScrollViewer x:Name="SettingsSearchScroll" Visibility="Collapsed" Padding="0,0,12,72"
+                              HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                              VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="2">
+                        <StackPanel x:Name="SettingsSearchList" Spacing="2" />
+                        <TextBlock x:Name="SettingsSearchEmpty" Style="{StaticResource RowNoteStyle}"
+                                   HorizontalAlignment="Center" Margin="8,18" Visibility="Collapsed" />
+                    </StackPanel>
+                </ScrollViewer>
                 <ListView x:Name="Nav" SelectionMode="Single" SelectionChanged="OnNavChanged" Padding="0,0,12,0"
                           AutomationProperties.Name="Navigation" ItemContainerStyle="{StaticResource NavItemStyle}">
                     <!-- Sections: the glass and its shape; the bar's features in the bar's order, left to right (Launchpad,
@@ -67,7 +112,7 @@
                 </ListView>
             </Grid>
 
-            <StackPanel x:Name="SidebarFooter" VerticalAlignment="Bottom" Spacing="4" Margin="10,0,18,18">
+            <StackPanel x:Name="SidebarFooter" Grid.Row="1" VerticalAlignment="Bottom" Spacing="4" Margin="10,0,18,18">
                 <Button x:Name="UpdateAvailableButton" Content="Update available" Visibility="Collapsed"
                         HorizontalAlignment="Stretch" Margin="0,0,0,10"
                         Style="{StaticResource PrimaryButtonStyle}" Click="OnOpenUpdate"
@@ -206,13 +251,14 @@
                                     <Grid RowSpacing="10">
                                         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                         <TextBlock Text="Tint" Style="{StaticResource RowTitleStyle}" />
-                                        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="0" Margin="-4,0,0,0">
+                                        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="0" Margin="-3,0,-3,0">
                                             <StackPanel x:Name="TintSwatches" Orientation="Horizontal" />
-                                            <Button x:Name="TintButton" Style="{StaticResource IconButtonStyle}" Width="32" Height="32" CornerRadius="16"
+                                            <Button x:Name="TintButton" Style="{StaticResource IconButtonStyle}"
+                                                    MinWidth="0" MinHeight="0" Width="26" Height="26" CornerRadius="13"
                                                     AutomationProperties.Name="Custom color" ToolTipService.ToolTip="Custom color">
-                                                <Grid Width="24" Height="24">
+                                                <Grid Width="20" Height="20">
                                                     <Ellipse x:Name="TintSwatch" Stroke="{ThemeResource CardStrokeBrush}" StrokeThickness="1" />
-                                                    <FontIcon Glyph="&#xE710;" FontSize="10" Foreground="{ThemeResource InkSecondaryBrush}" />
+                                                    <FontIcon Glyph="&#xE710;" FontSize="9" Foreground="{ThemeResource InkSecondaryBrush}" />
                                                 </Grid>
                                                 <Button.Flyout>
                                                     <Flyout Placement="BottomEdgeAlignedRight" FlyoutPresenterStyle="{StaticResource AtriumFlyoutStyle}">
@@ -259,17 +305,22 @@
                                     <Border x:Name="NotifyBackCard">
                                         <Grid>
                                             <Image x:Name="NotifyBackImage" Stretch="Fill" />
-                                            <Canvas x:Name="NotifyBackText" Width="384" Height="112" IsHitTestVisible="False" Visibility="Collapsed">
-                                                <Ellipse Canvas.Left="20" Canvas.Top="20.5" Width="7" Height="7" Fill="#0A84FF" />
+                                            <Canvas x:Name="NotifyBackText" Width="384" Height="86" IsHitTestVisible="False" Visibility="Collapsed">
+                                                <Border x:Name="NotifyBackIcon" Canvas.Left="16" Canvas.Top="25" Width="36" Height="36"
+                                                        CornerRadius="9" Background="#FFFF3B30">
+                                                    <FontIcon Glyph="&#xE787;" FontSize="17" Foreground="#FFFFFFFF"
+                                                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Border>
+                                                <Ellipse x:Name="NotifyBackDot" Canvas.Left="64" Canvas.Top="21" Width="6" Height="6" Fill="#0A84FF" />
                                                 <TextBlock x:Name="NotifyBackApp" Text="Calendar" Canvas.Left="32" Canvas.Top="15" Width="182" FontSize="12"
                                                            FontFamily="{StaticResource TitleFont}" IsTextScaleFactorEnabled="False"
-                                                           TextTrimming="CharacterEllipsis" />
-                                                <TextBlock x:Name="NotifyBackTime" Text="Just now" Canvas.Left="214" Canvas.Top="15" Width="120" FontSize="12"
+                                                           TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
+                                                <TextBlock x:Name="NotifyBackTime" Text="Just now" Canvas.Left="228" Canvas.Top="16" Width="114" FontSize="12"
                                                            FontFamily="{StaticResource EmphasisFont}" IsTextScaleFactorEnabled="False" TextAlignment="Right" />
-                                                <TextBlock x:Name="NotifyBackTitle" Text="Calendar reminder" Canvas.Left="20" Canvas.Top="37" Width="344"
+                                                <TextBlock x:Name="NotifyBackTitle" Text="Calendar reminder" Canvas.Left="75" Canvas.Top="14" Width="150"
                                                            FontSize="14" FontFamily="{StaticResource TitleFont}" IsTextScaleFactorEnabled="False"
                                                            TextTrimming="CharacterEllipsis" />
-                                                <TextBlock x:Name="NotifyBackBody" Canvas.Left="20" Canvas.Top="61" Width="344" FontSize="13"
+                                                <TextBlock x:Name="NotifyBackBody" Canvas.Left="64" Canvas.Top="37" Width="302" FontSize="13"
                                                            FontFamily="{StaticResource TextFont}" IsTextScaleFactorEnabled="False" TextWrapping="Wrap"
                                                            MaxLines="2" TextTrimming="CharacterEllipsis" />
                                             </Canvas>
@@ -278,21 +329,64 @@
                                     <Border x:Name="NotifyFrontCard">
                                         <Grid>
                                             <Image x:Name="NotifyFrontImage" Stretch="Fill" />
-                                            <Canvas x:Name="NotifyFrontText" Width="384" Height="112" IsHitTestVisible="False">
-                                                <Ellipse Canvas.Left="20" Canvas.Top="20.5" Width="7" Height="7" Fill="#0A84FF" />
+                                            <Canvas x:Name="NotifyFrontText" Width="384" Height="86" IsHitTestVisible="False">
+                                                <Border x:Name="NotifyFrontIcon" Canvas.Left="16" Canvas.Top="25" Width="36" Height="36"
+                                                        CornerRadius="9" Background="#FF07C160">
+                                                    <FontIcon Glyph="&#xE8BD;" FontSize="17" Foreground="#FFFFFFFF"
+                                                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Border>
+                                                <Ellipse x:Name="NotifyFrontDot" Canvas.Left="64" Canvas.Top="21" Width="6" Height="6" Fill="#0A84FF" />
                                                 <TextBlock x:Name="NotifyFrontApp" Text="WeChat" Canvas.Left="32" Canvas.Top="15" Width="182" FontSize="12"
                                                            FontFamily="{StaticResource TitleFont}" IsTextScaleFactorEnabled="False"
-                                                           TextTrimming="CharacterEllipsis" />
-                                                <TextBlock x:Name="NotifyFrontTime" Text="Just now" Canvas.Left="214" Canvas.Top="15" Width="120" FontSize="12"
+                                                           TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
+                                                <TextBlock x:Name="NotifyFrontTime" Text="Just now" Canvas.Left="228" Canvas.Top="16" Width="114" FontSize="12"
                                                            FontFamily="{StaticResource EmphasisFont}" IsTextScaleFactorEnabled="False" TextAlignment="Right" />
-                                                <TextBlock x:Name="NotifyFrontTitle" Text="Lin Chen" Canvas.Left="20" Canvas.Top="37" Width="344" FontSize="14"
+                                                <TextBlock x:Name="NotifyFrontTitle" Text="Lin Chen" Canvas.Left="75" Canvas.Top="14" Width="150" FontSize="14"
                                                            FontFamily="{StaticResource TitleFont}" IsTextScaleFactorEnabled="False"
                                                            TextTrimming="CharacterEllipsis" />
-                                                <TextBlock x:Name="NotifyFrontBody" Canvas.Left="20" Canvas.Top="61" Width="344" FontSize="13"
+                                                <TextBlock x:Name="NotifyFrontBody" Canvas.Left="64" Canvas.Top="37" Width="302" FontSize="13"
                                                            FontFamily="{StaticResource TextFont}" IsTextScaleFactorEnabled="False" TextWrapping="Wrap"
                                                            MaxLines="2" TextTrimming="CharacterEllipsis" />
                                             </Canvas>
                                         </Grid>
+                                    </Border>
+                                </Canvas>
+                                <Canvas x:Name="NotifyBuoyPreview" HorizontalAlignment="Left" VerticalAlignment="Top"
+                                        IsHitTestVisible="False" Visibility="Collapsed">
+                                    <Canvas.Clip><RectangleGeometry x:Name="NotifyBuoyClip" /></Canvas.Clip>
+                                    <Border x:Name="NotifyBuoySeaBack" Height="22" CornerRadius="11,11,0,0">
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                                <GradientStop Color="#00E8F4FF" Offset="0" />
+                                                <GradientStop Color="#2CE8F4FF" Offset="0.18" />
+                                                <GradientStop Color="#38F2FAFF" Offset="0.50" />
+                                                <GradientStop Color="#2CE8F4FF" Offset="0.82" />
+                                                <GradientStop Color="#00E8F4FF" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                    </Border>
+                                    <Image x:Name="NotifyBuoyIcon" Width="40" Height="40" Stretch="Uniform" />
+                                    <Border x:Name="NotifyBuoySea" Height="16" CornerRadius="8,8,0,0">
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                                <GradientStop Color="#00FFFFFF" Offset="0" />
+                                                <GradientStop Color="#52D9F4FF" Offset="0.18" />
+                                                <GradientStop Color="#66F5FBFF" Offset="0.50" />
+                                                <GradientStop Color="#52E8ECFF" Offset="0.82" />
+                                                <GradientStop Color="#00FFFFFF" Offset="1" />
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                        <Border Height="2" VerticalAlignment="Top" CornerRadius="1">
+                                            <Border.Background>
+                                                <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                                    <GradientStop Color="#00FFFFFF" Offset="0" />
+                                                    <GradientStop Color="#99CFEFFF" Offset="0.22" />
+                                                    <GradientStop Color="#CCFFFFFF" Offset="0.50" />
+                                                    <GradientStop Color="#99E4D9FF" Offset="0.78" />
+                                                    <GradientStop Color="#00FFFFFF" Offset="1" />
+                                                </LinearGradientBrush>
+                                            </Border.Background>
+                                        </Border>
                                     </Border>
                                 </Canvas>
                                 <Border CornerRadius="28" BorderThickness="1" BorderBrush="#1F000000" IsHitTestVisible="False" />
@@ -301,7 +395,10 @@
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <TextBlock x:Name="NotifyCaption" Style="{StaticResource FootnoteStyle}" VerticalAlignment="Center" Margin="4,0,0,0" />
-                            <Button Grid.Column="1" Content="Show again" Click="OnReplayNotify" HorizontalAlignment="Right" />
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                <Button Content="Show buoy effect" Click="OnReplayBuoy" />
+                                <Button Content="Show again" Click="OnReplayNotify" />
+                            </StackPanel>
                         </Grid>
                         <!-- Where cards come from: the chat apps one by one, then every other app -->
                         <StackPanel Margin="0,14,0,0">
@@ -587,8 +684,8 @@
                         <!-- Dock: what the bar shows, the icons, place and motion -->
                         <StackPanel x:Name="SideDock" Style="{StaticResource InspectorPageStyle}" Visibility="Collapsed">
                             <StackPanel>
-                                <TextBlock Text="Modules" Style="{StaticResource SectionStyle}" />
-                                <local:ToggleTile x:Name="BarSwitch" Title="Atrium taskbar" SwitchName="Atrium taskbar" Toggled="OnBarToggled" Flat="True"
+                                <TextBlock Text="Taskbar" Style="{StaticResource SectionStyle}" />
+                                <local:ToggleTile x:Name="BarSwitch" Title="Taskbar" SwitchName="Taskbar" Toggled="OnBarToggled" Flat="True"
                                                   Note="Turned off, Windows' own taskbar and notification banners come back; widgets and Stage Manager are not affected." />
                             </StackPanel>
                             <StackPanel x:Name="DockContent">
@@ -604,6 +701,9 @@
                                 <local:ToggleTile x:Name="ClickWindowPickerSwitch" Title="Click opens window picker"
                                                   SwitchName="Click opens window picker" Toggled="OnClickWindowPickerToggled" Flat="True"
                                                   Note="Left-clicking a multi-window app icon opens its window previews instead of cycling through windows." />
+                                <local:ToggleTile x:Name="TouchGesturesSwitch" Title="Touch gestures on the taskbar"
+                                                  SwitchName="Touch gestures on the taskbar" Toggled="OnTouchGesturesToggled" Flat="True"
+                                                  Note="Tap icons with larger hit targets, swipe inward for Start, swipe outward for Notifications, and scroll panels by touch." />
                                 <local:ToggleTile x:Name="GenieSwitch" Title="Genie effect" SwitchName="Minimize with the genie effect"
                                                   Toggled="OnGenieToggled" Flat="True"
                                                   Note="As on macOS, a window being minimized pours into its icon on the Atrium bar." />
@@ -758,7 +858,7 @@
                         <!-- Notifications: the bell, how long, what they show, where from -->
                         <StackPanel x:Name="SideNotify" Style="{StaticResource InspectorPageStyle}" Visibility="Collapsed">
                             <StackPanel>
-                                <TextBlock Text="Taskbar" Style="{StaticResource SectionStyle}" />
+                                <TextBlock Text="Notifications" Style="{StaticResource SectionStyle}" />
                                 <local:ToggleTile x:Name="NotificationsSwitch" Title="Notifications button" SwitchName="Show notifications button"
                                                   Toggled="OnBarContentToggled" Flat="True" />
                                 <local:ToggleTile x:Name="DesktopSwitch" Title="Show Desktop button" SwitchName="Show Desktop button"
@@ -772,6 +872,42 @@
                                                   Note="Show the number of unread messages on taskbar icons (WeChat, web apps and mail apps that put it in their window title)." />
                                 <local:ToggleTile x:Name="AttentionBounceSwitch" Title="Bounce on new messages" SwitchName="Bounce apps with new messages"
                                                   Toggled="OnBarContentToggled" Flat="True" Note="An app with a new message hops a few times on the taskbar." />
+                            </StackPanel>
+                            <StackPanel>
+                                <TextBlock Text="Buoy notification" Style="{StaticResource SectionStyle}" />
+                                <local:ToggleTile x:Name="MoonriseSwitch" Title="Buoy while the bar is hidden" SwitchName="Buoy notification"
+                                                  Toggled="OnMoonriseToggled" Flat="True"
+                                                  Note="An app's icon rises from a thin sea at the taskbar's screen edge like a buoy. Only while the taskbar is hidden." />
+                                <local:ToggleTile x:Name="MoonriseGameHideSwitch" Title="Hide the buoy over games"
+                                                  SwitchName="Hide the Moonrise buoy over games"
+                                                  Toggled="OnMoonriseGameHideToggled" Flat="True"
+                                                  Note="Uses the same fullscreen-game detection as the main taskbar." />
+                                <local:ToggleTile x:Name="MoonNoAutoFallSwitch" Title="Keep the buoy afloat"
+                                                  SwitchName="Keep the Moonrise buoy afloat"
+                                                  Toggled="OnMoonNoAutoFallToggled" Flat="True"
+                                                  Note="After the stable float the icon rests half-submerged, faintly visible, until you click it to open the app." />
+                                <StackPanel Style="{StaticResource FlatRowStyle}">
+                                    <TextBlock Text="Buoy quality" Style="{StaticResource RowTitleStyle}" />
+                                    <local:SegmentTrack>
+                                        <RadioButton x:Name="MoonQualityBalanced" GroupName="moonquality" Content="Balanced" Tag="balanced"
+                                                     Style="{StaticResource SegmentStyle}" Checked="OnMoonQualityChecked" />
+                                        <RadioButton x:Name="MoonQualityBest" GroupName="moonquality" Content="Best" Tag="best"
+                                                     Style="{StaticResource SegmentStyle}" Checked="OnMoonQualityChecked" />
+                                        <RadioButton x:Name="MoonQualityNone" GroupName="moonquality" Content="No effects" Tag="none"
+                                                     Style="{StaticResource SegmentStyle}" Checked="OnMoonQualityChecked" />
+                                    </local:SegmentTrack>
+                                </StackPanel>
+                                <StackPanel Style="{StaticResource FlatRowStyle}">
+                                    <TextBlock Text="Sea edge" Style="{StaticResource RowTitleStyle}" />
+                                    <local:SegmentTrack>
+                                        <RadioButton x:Name="MoonEdgeDock" GroupName="moonedge" Content="Follow the taskbar" Tag="dock"
+                                                     Style="{StaticResource SegmentStyle}" Checked="OnMoonEdgeChecked" />
+                                        <RadioButton x:Name="MoonEdgeBottom" GroupName="moonedge" Content="Screen bottom" Tag="bottom"
+                                                     Style="{StaticResource SegmentStyle}" Checked="OnMoonEdgeChecked" />
+                                    </local:SegmentTrack>
+                                </StackPanel>
+                                <local:ToggleTile x:Name="MoonClickThroughSwitch" Title="Click through the buoy" SwitchName="Click through the buoy"
+                                                  Toggled="OnMoonClickThroughToggled" Flat="True" />
                             </StackPanel>
                             <StackPanel>
                                 <Grid>
@@ -802,6 +938,9 @@
                                                          Style="{StaticResource SegmentStyle}" Checked="OnNotifyCornerChecked" />
                                         </local:SegmentTrack>
                                     </StackPanel>
+                                    <local:ToggleTile x:Name="NotifyShowIconSwitch" Title="Show app icon" SwitchName="Show app icon"
+                                                      Toggled="OnNotifyShowIconToggled" Flat="True"
+                                                      Note="Show the app's icon on the left side of notification cards." />
                                     <local:ToggleTile x:Name="HideBodySwitch" Title="Hide notification content" SwitchName="Hide notification content"
                                                       Toggled="OnHideBodyToggled" Flat="True"
                                                       Note="Cards show only the app and the title; the notification window is also excluded from screen capture and sharing." />

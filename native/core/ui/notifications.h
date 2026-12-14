@@ -31,6 +31,7 @@ public:
     std::function<RECT()> barRect;
     std::function<void(int unread)> onUnread;
     std::function<bool(const Notice&)> onActivate; // runs the notice's action
+    std::function<IconImage(const Notice&)> resolveIcon; // resolves the sender's app icon for the card
     // True while another of Atrium's panels is open: new cards wait for it to
     // close instead of overlapping it (checked again until then).
     std::function<bool()> held;
@@ -46,7 +47,8 @@ public:
     bool CenterVisible() const { return center_.surface && center_.surface->Visible(); }
     void DismissPopup();
     void Clear();
-    void SetOptions(double timeoutSeconds, bool hideBody, const std::wstring& placement, bool notifyFullscreen = false, bool notifyAlways = false);
+    void SetOptions(double timeoutSeconds, bool hideBody, const std::wstring& placement, bool notifyFullscreen = false, bool notifyAlways = false,
+                    bool showIcon = true);
     void SetDoNotDisturb(bool on);
     bool DoNotDisturb() const { return dnd_; }
     // Corner radius (DIP), the bar's; the cards are concentric with it.
@@ -99,6 +101,9 @@ private:
     };
 
     struct PaintFrame;
+    void CloseCenter();
+    void ShowQuickClear(RECT rect, POINT origin);
+    void PaintQuickClear(Canvas& c);
     void Paint(Mode mode, Canvas& c);
     void StepCards(View& v, Canvas& c, const std::vector<const Notice*>& shown, PaintFrame& f);
     void StepSingleCard(View& v, Canvas& c, size_t i, const Notice& n, PaintFrame& f);
@@ -129,6 +134,7 @@ private:
     void LayoutCorner(Mode mode, View& v, size_t shownCount);
     void LayoutAnchored(Mode mode, View& v, size_t shownCount);
     void CommitSurfaceRect(Mode mode, View& v, RECT r, float scale, POINT origin, bool animateShow, bool handoff);
+    float CardWidth() const;
     float CardHeight() const;
     float CardRadius() const; // the bar's, as far as the card's height allows
     std::vector<const Notice*> Shown(Mode mode) const;
@@ -147,7 +153,8 @@ private:
     View& ViewOf(Mode mode) { return mode == Mode::Popup ? popup_ : center_; }
     const View& ViewOf(Mode mode) const { return mode == Mode::Popup ? popup_ : center_; }
 
-    View popup_, center_;
+    View popup_, center_, quick_;
+    bool openedFromBell_ = false;
     std::vector<Notice> notices_;  // newest first
     std::vector<uint64_t> popupIds_; // shown by the popup, newest first
     bool expanded_ = false;
@@ -157,6 +164,7 @@ private:
     double timeout_ = 6;
     bool always_ = false;
     bool hideBody_ = false;
+    bool showIcon_ = true;
     bool notifyFullscreen_ = false;
     bool dnd_ = false;
     bool corner_ = false, left_ = false, bottom_ = false; // notifyPlacement: a corner of the main screen

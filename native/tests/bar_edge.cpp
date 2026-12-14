@@ -124,16 +124,20 @@ TEST(BarEdgeTest, BarWindowPlacementCoexistingWithTaskbar)
 
 TEST(BarEdgeTest, BarWindowPlacementMargins)
 {
-    const int winW = 600, barH = 60, insetTop = 18, inset = 14, winH = barH + insetTop + inset;
+    const int winW = 600, barH = 60, insetTop = 18, inset = 14;
 
-    // All four edges with hidden taskbar and margin 0 and 10.
-    for (int margin : {0, 10}) {
+    for (int margin : {0, 10, 14, 45}) {
+        const int winH = BarWindowHeight(barH, insetTop, inset, margin);
         for (BarEdge edge : {BarEdge::Bottom, BarEdge::Top, BarEdge::Left, BarEdge::Right}) {
             const RECT work = ShortenEdge(kScreen, edge, 48);
             const RECT win = PlaceBarWindow({edge, kScreen, work, winW, winH, barH, margin, insetTop, true, 0});
             const RECT glass = GlassBand(edge, win, winW, insetTop, barH);
             const LONG sign = (edge == BarEdge::Top || edge == BarEdge::Left) ? 1 : -1;
             EXPECT_EQ(OuterEdge(glass, edge), OuterEdge(kScreen, edge) + sign * margin) << "four edges: glass sits margin px from monitor edge";
+            EXPECT_EQ(OuterEdge(win, edge), OuterEdge(kScreen, edge) - sign * std::max(0, inset - margin))
+                << "#416: the slide must reach the screen edge while preserving shadow space";
+            const RECT besideTaskbar = PlaceBarWindow({edge, kScreen, work, winW, winH, barH, margin, insetTop, false, 0});
+            EXPECT_EQ(OuterEdge(besideTaskbar, edge), OuterEdge(work, edge) - sign * std::max(0, inset - margin));
         }
     }
 }
@@ -442,38 +446,28 @@ TEST(BarEdgeTest, PlanTaskbarReorderNeverPinsUnpinned)
     EXPECT_EQ(pinnedNeg.toIndex, 0);
 }
 
-TEST(BarEdgeTest, DecideMenuBarPosChangedDisabledGuard)
-{
-    EXPECT_EQ(DecideMenuBarPosChanged(true, true), MenuBarPosChangedAction::RePlace);
-    EXPECT_EQ(DecideMenuBarPosChanged(true, false), MenuBarPosChangedAction::RePlace);
-    EXPECT_EQ(DecideMenuBarPosChanged(false, true), MenuBarPosChangedAction::RemoveAppBar)
-        << "#373-3: disabled MenuBar still registered removes AppBar instead of re-placing";
-    EXPECT_EQ(DecideMenuBarPosChanged(false, false), MenuBarPosChangedAction::RemoveAppBar)
-        << "#384: disabled MenuBar removes AppBar on ABN_POSCHANGED even if local appBar_ desynced";
-}
-
-TEST(BarEdgeTest, ConfirmMenuBarAppBarRemovalCases)
+TEST(BarEdgeTest, ConfirmAppBarRemovalCases)
 {
     const HWND trayA = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001));
     const HWND trayB = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2002));
 
     // Delivered and non-zero SHAppBarMessage return confirms removal, even if shell HWND is absent or unchanged.
-    EXPECT_TRUE(ConfirmMenuBarAppBarRemoval(true, 1, trayA, 100, trayA, 100));
-    EXPECT_TRUE(ConfirmMenuBarAppBarRemoval(true, 1, nullptr, 0, trayA, 100));
+    EXPECT_TRUE(ConfirmAppBarRemoval(true, 1, trayA, 100, trayA, 100));
+    EXPECT_TRUE(ConfirmAppBarRemoval(true, 1, nullptr, 0, trayA, 100));
 
     // Transient Explorer absence (!currentTray) must keep retry pending.
-    EXPECT_FALSE(ConfirmMenuBarAppBarRemoval(false, 0, nullptr, 0, trayA, 100)) << "#384: transient missing Shell_TrayWnd must not clear appBarRemovePending_";
-    EXPECT_FALSE(ConfirmMenuBarAppBarRemoval(true, 0, nullptr, 0, trayA, 100));
+    EXPECT_FALSE(ConfirmAppBarRemoval(false, 0, nullptr, 0, trayA, 100)) << "#384: transient missing Shell_TrayWnd must not clear appBarRemovePending_";
+    EXPECT_FALSE(ConfirmAppBarRemoval(true, 0, nullptr, 0, trayA, 100));
 
     // Delivered with out == 0 on same shell keeps retry pending.
-    EXPECT_FALSE(ConfirmMenuBarAppBarRemoval(true, 0, trayA, 100, trayA, 100)) << "#384: ABM_REMOVE returning 0 on the same shell must keep retry pending";
-    EXPECT_FALSE(ConfirmMenuBarAppBarRemoval(false, 1, trayA, 100, trayA, 100));
-    EXPECT_FALSE(ConfirmMenuBarAppBarRemoval(false, 0, trayB, 0, trayA, 100)) << "#384: replacement shell without a live PID does not confirm removal";
+    EXPECT_FALSE(ConfirmAppBarRemoval(true, 0, trayA, 100, trayA, 100)) << "#384: ABM_REMOVE returning 0 on the same shell must keep retry pending";
+    EXPECT_FALSE(ConfirmAppBarRemoval(false, 1, trayA, 100, trayA, 100));
+    EXPECT_FALSE(ConfirmAppBarRemoval(false, 0, trayB, 0, trayA, 100)) << "#384: replacement shell without a live PID does not confirm removal";
 
     // Confirmed live replacement shell (new HWND or new PID) clears retry.
-    EXPECT_TRUE(ConfirmMenuBarAppBarRemoval(false, 0, trayB, 100, trayA, 100)) << "#384: live replacement shell HWND confirms old registration is gone";
-    EXPECT_TRUE(ConfirmMenuBarAppBarRemoval(true, 0, trayA, 200, trayA, 100)) << "#384: live replacement shell PID confirms old registration is gone";
-    EXPECT_TRUE(ConfirmMenuBarAppBarRemoval(false, 0, trayB, 200, nullptr, 100));
+    EXPECT_TRUE(ConfirmAppBarRemoval(false, 0, trayB, 100, trayA, 100)) << "#384: live replacement shell HWND confirms old registration is gone";
+    EXPECT_TRUE(ConfirmAppBarRemoval(true, 0, trayA, 200, trayA, 100)) << "#384: live replacement shell PID confirms old registration is gone";
+    EXPECT_TRUE(ConfirmAppBarRemoval(false, 0, trayB, 200, nullptr, 100));
 }
 
 TEST(BarEdgeTest, RemoteDesktopFullscreenPolicy)
@@ -517,5 +511,32 @@ TEST(BarEdgeTest, RemoteDesktopFullscreenPolicy)
 
     const RECT maxCaptionedRdp{0, 28, 1920, 1080};
     EXPECT_FALSE(IsFullscreenWindowBounds(maxCaptionedRdp, maxCaptionedRdp, monLeft, workLeft, WS_OVERLAPPEDWINDOW, true));
+}
+
+TEST(BarEdgeTest, VisualItemEquality)
+{
+    TaskItem a;
+    a.key = L"chrome.exe";
+    a.name = L"Tab 1";
+    a.active = true;
+    a.badge = 2;
+    a.iconVersion = 3;
+    a.windows = {reinterpret_cast<HWND>(static_cast<uintptr_t>(0x100))};
+
+    TaskItem titleOnlyChange = a;
+    titleOnlyChange.name = L"Tab 2";
+    EXPECT_TRUE(AreBarItemListsVisuallyEqual({a}, {titleOnlyChange})) << "title-only changes do not require relayout";
+
+    TaskItem badgeChange = a;
+    badgeChange.badge = 3;
+    EXPECT_FALSE(AreBarItemListsVisuallyEqual({a}, {badgeChange}));
+
+    TaskItem iconChange = a;
+    iconChange.iconVersion = 4;
+    EXPECT_FALSE(AreBarItemListsVisuallyEqual({a}, {iconChange}));
+
+    TaskItem closedWindows = a;
+    closedWindows.windows.clear();
+    EXPECT_FALSE(AreBarItemListsVisuallyEqual({a}, {closedWindows}));
 }
 } // namespace

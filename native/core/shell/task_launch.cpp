@@ -267,6 +267,8 @@ std::wstring TaskProcessImagePath(HANDLE process)
 
 bool ExecTaskLaunch(const std::wstring& file, const std::wstring& args, const std::wstring& dir, bool noAsync)
 {
+    if (file.empty())
+        return false;
     LaunchRequest req;
     req.target = file;
     req.parameters = args;
@@ -279,8 +281,13 @@ bool ExecTaskLaunch(const std::wstring& file, const std::wstring& args, const st
         req.kind = LaunchTargetKind::Executable;
     req.privilege = LaunchPrivilege::ShellDefault;
     req.noAsync = noAsync;
-    req.preferExplorerShell = !file.empty() && (req.kind != LaunchTargetKind::AppUserModelId || req.parameters.empty());
+    req.preferExplorerShell = req.kind != LaunchTargetKind::AppUserModelId || req.parameters.empty();
 
+    if (!noAsync) {
+        ShellLaunchAsync(std::move(req));
+        Log(L"tasks: queued launch %s", file.c_str());
+        return true;
+    }
     const LaunchResult result = ShellLaunch(req);
     if (result.outcome != LaunchOutcome::Succeeded) {
         Log(L"tasks: launch of %s failed (%lu)", file.c_str(), result.error);
@@ -300,7 +307,8 @@ bool ProcessRuns(const std::wstring& exe)
         if (_wcsicmp(pe.szExeFile, name) != 0)
             continue;
         winrt::handle p(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID));
-        found = p && _wcsicmp(TaskProcessImagePath(p.get()).c_str(), exe.c_str()) == 0;
+        const std::wstring image = p ? TaskProcessImagePath(p.get()) : std::wstring{};
+        found = !image.empty() && (_wcsicmp(image.c_str(), exe.c_str()) == 0 || FinalPathFolded(image) == FinalPathFolded(exe));
     }
     if (snap != INVALID_HANDLE_VALUE)
         CloseHandle(snap);
@@ -400,7 +408,13 @@ bool SendTaskSysCommand(HWND h, WPARAM command)
         ShowWindowAsync(h, command == SC_RESTORE ? SW_RESTORE : SW_MINIMIZE);
         return true;
     }
-    SendMessageTimeoutW(h, WM_SYSCOMMAND, command, 0, SMTO_ABORTIFHUNG, 500, &ignored);
+    const bool sent = SendMessageTimeoutW(h, WM_SYSCOMMAND, command, 0, SMTO_ABORTIFHUNG, 500, &ignored) != 0;
+    if (command == SC_MINIMIZE && ShouldFallbackMinimizeAfterSysCommand(sent, IsWindow(h) != FALSE, IsWindowVisible(h) != FALSE, IsIconic(h) != FALSE,
+                                                                        IsWindowEnabled(h) != FALSE, GetLastActivePopup(h) == h)) {
+        Log(L"tasks: SC_MINIMIZE had no effect on %p (sent=%d); falling back to SW_MINIMIZE", h, sent ? 1 : 0);
+        ShowWindowAsync(h, SW_MINIMIZE);
+        return true;
+    }
     return false;
 }
 

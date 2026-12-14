@@ -15,11 +15,13 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -28,10 +30,11 @@
 namespace atrium {
 
 inline constexpr DWORD kWpnDebounceMs = 200;
-inline constexpr ULONGLONG kWpnSelfEchoMs = 400;
+inline constexpr ULONGLONG kWpnSelfEchoMs = 2000;
 inline constexpr ULONGLONG kWpnIdleFallbackMs = 300000;
-inline constexpr ULONGLONG kWpnRecentFallbackMs = 30000;
-inline constexpr ULONGLONG kWpnNoWatchPollMs = 5000;
+inline constexpr ULONGLONG kWpnRecentFallbackMs = 60000;
+inline constexpr ULONGLONG kWpnNoWatchPollMs = 15000;
+inline constexpr ULONGLONG kWpnShmCheckMs = 1000;
 inline constexpr ULONGLONG kWpnDeniedRetryMs = 30000;
 inline constexpr ULONGLONG kWpnWatchRetryMs = 60000;
 
@@ -59,82 +62,30 @@ inline bool IsWpnDatabaseFile(std::wstring_view fileName)
 inline ULONGLONG WpnFailureBackoffMs(int failures) { return failures <= 0 ? 0 : std::min<ULONGLONG>(1000ULL << std::min(failures - 1, 6), 60000); }
 inline bool ShouldLogWpnFailure(int failures) { return failures <= 3 || failures % 100 == 0; }
 
-inline ULONGLONG WpnNoOpBackoffMs(int noOpStreak)
-{
-    if (noOpStreak <= 0)
-        return kWpnSelfEchoMs;
-    if (noOpStreak == 1)
-        return 5000;
-    if (noOpStreak == 2)
-        return 15000;
-    if (noOpStreak == 3)
-        return 45000;
-    return 120000;
-}
-
-inline ULONGLONG NextWpnSuppressUntil(ULONGLONG afterPollTick, ULONGLONG oldSuppressUntil, bool triggeredByDir, bool changed, int& noOpStreak)
-{
-    if (changed) {
-        noOpStreak = 0;
-        return afterPollTick + kWpnSelfEchoMs;
-    }
-    if (triggeredByDir) {
-        ++noOpStreak;
-        return afterPollTick + WpnNoOpBackoffMs(noOpStreak);
-    }
-    if (afterPollTick >= oldSuppressUntil)
-        noOpStreak = 0;
-    return std::max(oldSuppressUntil, afterPollTick + kWpnSelfEchoMs);
-}
-
-struct WpnWatchErrorAction {
-    bool keepPending = false;
-    bool reissue = false;
-    bool close = false;
-    bool rescanNeeded = false;
+struct WpnToastSignature {
+    uint64_t hash = 0;
+    int count = 0;
+    bool operator==(const WpnToastSignature&) const = default;
 };
 
-inline WpnWatchErrorAction ClassifyWpnWatchError(DWORD err)
-{
-    if (err == ERROR_IO_INCOMPLETE)
-        return {.keepPending = true};
-    if (err == ERROR_NOTIFY_ENUM_DIR)
-        return {.reissue = true, .rescanNeeded = true};
-    return {.close = true};
-}
+// Read-only fingerprint of toast rows in wpndatabase.db; returns nullopt if unavailable, locked, or schema differs.
+std::optional<WpnToastSignature> ReadWpnToastSignature(const std::wstring& dbPath);
 
-struct WpnWatchConsumeResult {
-    bool dbChanged = false;
-    bool rescanNeeded = false;
+// Copy of the 48-byte SQLite WAL-index header (bytes 0..47 of wpndatabase.db-shm when hdr1 == hdr2).
+// WpnUserService keeps wpndatabase.db-wal open and reuses WAL frames in place without changing file size
+// or directory LastWriteTime, so ReadDirectoryChangesW can stay silent; checking this 96-byte header
+// catches every WAL commit in microseconds with zero disk writes or WpnUserService IPC.
+struct WpnShmStamp {
+    std::array<uint8_t, 48> header{};
+    bool operator==(const WpnShmStamp&) const = default;
 };
 
-inline WpnWatchConsumeResult ClassifyWpnWatchCompletion(DWORD bytes, bool dbChanged)
-{
-    if (bytes == 0)
-        return {.dbChanged = false, .rescanNeeded = true};
-    return {.dbChanged = dbChanged, .rescanNeeded = false};
-}
+std::optional<WpnShmStamp> ReadWpnShmStamp(const std::wstring& shmPath);
 
-struct WpnPendingDirState {
-    bool hasPendingDirPoll = false;
-    bool pendingRescan = false;
-    ULONGLONG pendingPollAt = 0;
-};
-
-inline void ApplyWpnWatchConsume(WpnPendingDirState& state, WpnWatchConsumeResult consume, ULONGLONG nowTick, ULONGLONG suppressDirUntil)
+// A second toast can arrive during the listener's own writes. Check once when the quiet period ends.
+inline ULONGLONG WpnChangeDeadline(ULONGLONG now, ULONGLONG suppressUntil, ULONGLONG pending)
 {
-    if (consume.rescanNeeded) {
-        if (!state.pendingRescan) {
-            state.pendingRescan = true;
-            state.hasPendingDirPoll = true;
-            state.pendingPollAt = nowTick + kWpnDebounceMs;
-        }
-        return;
-    }
-    if (consume.dbChanged && nowTick >= suppressDirUntil && !state.hasPendingDirPoll) {
-        state.hasPendingDirPoll = true;
-        state.pendingPollAt = nowTick + kWpnDebounceMs;
-    }
+    return pending ? pending : std::max(now + kWpnDebounceMs, suppressUntil);
 }
 
 inline DWORD NextWpnWaitMs(ULONGLONG nowTick, bool watchActive, bool hasPendingDirPoll, ULONGLONG pendingPollAt, ULONGLONG lastPollAt, bool hasActiveToast)

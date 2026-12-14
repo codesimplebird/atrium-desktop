@@ -54,7 +54,7 @@ LRESULT CALLBACK ExtrasHost::Proc(HWND h, UINT m, WPARAM w, LPARAM l)
     auto* self = reinterpret_cast<ExtrasHost*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (m == WM_MEDIA_STATE) {
         const auto snapshot = TakePosted<MediaSnapshot>(l); // always taken back; a stale one is dropped
-        if (self && self->media_)
+        if (self && self->media_ && snapshot)
             self->OnMedia(*snapshot);
         return 0;
     }
@@ -168,7 +168,7 @@ void ExtrasHost::Apply(const Settings& s, float radius)
                                96); // read once at a size every scale draws from
     if (!stacksOn_)
         stacks_.Close();
-    launchpadOn_ = s.showLaunchpad;
+    launchpadOn_ = s.launchpad;
     launchpad_.SetTint(s.launchpadMaterial == L"tint");
     launchpad_.SetFullscreen(s.launchpadLayout == L"fullscreen");
     launchpad_.SetHideLabels(s.launchpadHideLabels);

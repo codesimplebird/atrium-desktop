@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <numbers>
+#include <unordered_map>
 #include <utility>
 
 namespace atrium {
@@ -55,6 +56,43 @@ void ModePicture(Canvas& c, ProjectionMode m, float cx, float cy, D2D1_COLOR_F i
     }
 }
 
+struct AudioIconCache {
+    HWND hwnd = nullptr;
+    std::unordered_set<std::wstring> keys;
+};
+
+std::unordered_map<const ControlCenter*, AudioIconCache>& AudioCaches()
+{
+    static std::unordered_map<const ControlCenter*, AudioIconCache> map;
+    return map;
+}
+
+std::wstring AudioAppCacheKey(const AudioApp& a, int iconPx)
+{
+    return L"audio:" + a.key + L"|" + std::to_wstring(iconPx) + L"|" + std::to_wstring(a.icon.width) + L"x" + std::to_wstring(a.icon.height);
+}
+
+void PruneAudioIconCache(const ControlCenter* owner, Surface& surface, const std::vector<AudioApp>& apps, float scale)
+{
+    auto& caches = AudioCaches();
+    if (caches.size() > 32)
+        std::erase_if(caches, [](const auto& kv) { return !kv.second.hwnd || !IsWindow(kv.second.hwnd); });
+    auto& entry = caches[owner];
+    if (entry.hwnd != surface.Hwnd()) {
+        entry.hwnd = surface.Hwnd();
+        entry.keys.clear();
+    }
+    const int iconPx = int(std::lround(26.f * scale));
+    std::unordered_set<std::wstring> live;
+    for (const AudioApp& a : apps)
+        if (!a.icon.Empty())
+            live.insert(AudioAppCacheKey(a, iconPx));
+    for (const std::wstring& k : entry.keys)
+        if (!live.contains(k))
+            surface.ForgetImage(k);
+    entry.keys = std::move(live);
+}
+
 } // namespace
 
 float ControlCenter::Hover(Canvas& c, const std::wstring& id, bool on)
@@ -85,6 +123,8 @@ void ControlCenter::PaintPage(Canvas& c, const Theme& t, Page page)
         PaintDisplays(c, t, card);
     else if (page == Page::Weather)
         PaintWeather(c, t, card);
+    else if (page == Page::Network)
+        PaintNetwork(c, t, card);
     else
         PaintCast(c, t, card);
 }
@@ -115,6 +155,7 @@ std::vector<ShapeDip> ControlCenter::BuildMorphShapes(D2D1_RECT_F card, float e)
 // into one (or come out of it) while one page fades into the other.
 void ControlCenter::Paint(Canvas& c)
 {
+    PruneAudioIconCache(this, surface_, apps_, c.scale);
     const Theme& t = c.theme;
     const float winH = winH_ = WinH(c.scale);
     const float target = HeightOf(page_);
@@ -319,12 +360,14 @@ void ControlCenter::PaintSlider(Canvas& c, const Theme& t, D2D1_RECT_F card, con
     c.Fill(track, r, Alpha(t.text, 0.14f + 0.04f * hv));
     const float k = float(std::clamp(value, 0, 100)) / 100.f;
     const D2D1_RECT_F fill = D2D1::RectF(track.left, track.top, track.left + th + (track.right - track.left - th) * k, track.bottom);
-    c.Fill(fill, r, dim ? Alpha(t.text, 0.45f) : Alpha(t.text, 0.9f));
+    // Keep the fill milky on both sides of the glass. Soften it over dark backgrounds.
+    const float light = c.DarkAt(fill);
+    c.Fill(fill, r, D2D1::ColorF(0xFAFBFD, dim ? 0.60f : 0.72f + 0.26f * light));
+    // On pale glass the filled end would otherwise disappear into the card at 100%.
+    c.Stroke(fill, r, D2D1::ColorF(0x454A55, 0.17f * light), 0.75f);
     const bool halo = c.halo;
     c.halo = false;
-    // The symbol sits on the fill: the local glass's side of the ink.
-    const bool darkFill = c.DarkAt(fill) >= 0.5f;
-    const D2D1_COLOR_F onFill = darkFill ? D2D1::ColorF(1, 1, 1, 0.97f) : D2D1::ColorF(0.07f, 0.07f, 0.09f, 0.97f);
+    const D2D1_COLOR_F onFill = D2D1::ColorF(0x404650, 0.94f);
     const D2D1_RECT_F g = D2D1::RectF(track.left + 2, track.top, track.left + th + 2, track.bottom);
     c.Glyph(glyph, g, 11, onFill);
     c.halo = halo;
@@ -633,7 +676,7 @@ void ControlCenter::PaintSoundAppRow(Canvas& c, const Theme& t, const AudioApp& 
     if (ih > 0.001f || pressed_ == mid)
         c.Fill(D2D1::RectF(icon.left - 4, icon.top - 4, icon.right + 4, icon.bottom + 4), 9, pressed_ == mid ? t.press : Alpha(t.hover, ih));
     if (!a.icon.Empty())
-        c.Image(L"audio:" + a.key, a.icon, icon, a.muted ? 0.4f : 1.f);
+        c.Image(AudioAppCacheKey(a, int(std::lround(26.f * c.scale))), a.icon, icon, a.muted ? 0.4f : 1.f);
     else
         c.Glyph(a.key == L"#system" ? L"\uE767" : L"\uE71D", icon, 14, a.muted ? t.faint : t.text);
     if (a.muted) {

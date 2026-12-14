@@ -25,6 +25,7 @@
 #include "shell/task_model.h"
 #include "ui/stage_displays.h"
 #include "ui/stage_merge.h"
+#include "ui/stage_min_intercept.h"
 #include "ui/stage_scroll.h"
 #include "ui/stage_open.h"
 #include "ui/stage_watch.h"
@@ -61,6 +62,21 @@ public:
     StageManager(const StageManager&) = delete;
     StageManager& operator=(const StageManager&) = delete;
 
+    // While a call into a stage is on the stack, stages are not replaced or destroyed (StageHost defers
+    // that): a cross-process COM call inside one (the virtual desktop check) pumps sent messages, a
+    // display going away (WM_DISPLAYCHANGE) among them. UI thread.
+    class BusyScope {
+    public:
+        BusyScope() { ++g_busyDepth; }
+        ~BusyScope() { --g_busyDepth; }
+        BusyScope(const BusyScope&) = delete;
+        BusyScope& operator=(const BusyScope&) = delete;
+        static bool Any() { return g_busyDepth > 0; }
+
+    private:
+        static inline int g_busyDepth = 0;
+    };
+
     const std::wstring& DisplayId() const { return displayId_; }
     HMONITOR Monitor() const { return monitor_; }
     bool OnRight() const { return onRight_; }
@@ -82,13 +98,10 @@ public:
     void SetOnRight(bool onRight);
     void SetBarEdge(BarEdge edge);
     void SetAutoHide(bool autoHide);
-    // A window minimized on the stage goes to the strip (setting stageMinimize), on a card of its own.
-    // A window whose minimize Stage Manager animates itself (into its strip).
-    // A window the stage puts away itself (a pick in the strip, a click on the desktop) is its own whether
-    // or not minimized windows go to the strip; the user's minimize of a stage window only when they do.
-    bool OwnsMinimize(HWND window) const
+    // Ownership inputs for StageHost's per-display minimize dispatch (SelectStageMinimizeOwner).
+    StageMinimizeCandidate MinimizeCandidate(HWND window) const
     {
-        return Active() && (parked_.contains(window) || Flying(window) || (minimizeToStrip_ && (up_.contains(window) || InStage(window))));
+        return {monitor_, Active(), parked_.contains(window), Flying(window), minimizeToStrip_, up_.contains(window) || InStage(window), HasItem(window)};
     }
     void SetMinimizeToStrip(bool on);
     // EVENT_SYSTEM_MINIMIZESTART (its hook while the option is on): at once, not when the task model next reports.
@@ -101,7 +114,7 @@ public:
     void SetNotFullscreen(bool on) { notFullscreen_ = on; } // stageNotFullscreen: the flight layer a pixel short (Launch)
     // A window coming back from the strip will fill this monitor (maximized): the bar may go at once.
     std::function<void(HMONITOR)> onCoverSoon;
-    void MoveSize(HWND window, bool start) { start ? BeginDrag(window) : FinishDrag(window); } // EVENT_SYSTEM_MOVESIZESTART/END
+    bool MoveSize(HWND window, bool start) { return start ? (BeginDrag(window), false) : FinishDrag(window); } // EVENT_SYSTEM_MOVESIZESTART/END
     void SetMonitor(HMONITOR monitor, bool refresh = false);
     // The task model changed (every group, also those the bar does not show).
     void Update(const std::vector<TaskItem>& items);
@@ -179,7 +192,7 @@ private:
 
     static bool Transient(HWND h);
     static void SetTransitions(HWND h, bool on);
-    static bool OnMonitor(HWND h, HMONITOR m) { return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == m; }
+    static bool OnMonitor(HWND h, HMONITOR m) { return m != nullptr && WindowDisplayMonitor(h) == m; }
     static std::wstring AppKeyOf(const std::wstring& key);
     static bool HasKey(const Set& set, const std::wstring& key);
     static void CollectEntryIconKeys(const std::vector<std::wstring>& keys, int iconPx, size_t maxIcons, std::unordered_set<std::wstring>& out);
@@ -187,7 +200,7 @@ private:
     // A window being dragged (stage_manager.cpp): which group it is over, and what happens where it lands.
     void BeginDrag(HWND window);
     void StepDrag(POINT screen);
-    void FinishDrag(HWND window);
+    bool FinishDrag(HWND window);
     void CancelDrag();
     // The cards' close buttons (stage_paint.cpp / stage_manager.cpp): painted at `corner` (the front picture's top right, the
     // card's own coordinates) and kept for the pointer at `at` (where it shows); the pointer's messages.
@@ -207,7 +220,8 @@ private:
     void PictureTaken();       // WM_STAGE_PICTURE
     void ApplyShrinkResult(const WindowSnapshots::Result& r);
     void ScheduleOldLargeShrinks();
-    void Launch();             // the flight layer, up for a flight
+    void Launch();
+    void WarmFlight(HWND window);             // the flight layer, up for a flight
     void Foresee();            // pictures of the stage's windows, ahead of a pick
     void PutDown(HWND window, bool fly); // minimizes a window put away, once; its picture flies to the strip
     Set SetOf(const std::wstring& key) const; // the set in the strip `key` belongs to, or just it
@@ -255,11 +269,6 @@ private:
     // The strip.
     void Rebuild(bool keepAnchor = true);
     bool Active() const { return enabled_ && !suspended_; }
-    void SuspendStage();
-    void ResumeStage();
-    void ForgetWindowPicture(HWND window);
-    void CollectLiveResumeWindows(const StageDisplaySavedState& state, const std::vector<StageSavedWindow>& stStage,
-                                  std::unordered_map<uintptr_t, StageLiveWindow>& liveValidByHwnd, std::unordered_set<uintptr_t>& otherDesktopHwnds);
     std::vector<Entry> BuildStripEntries() const;
     void Layout();
     void Show();
@@ -271,6 +280,7 @@ private:
     void ProcessOpenIntent();
     void SyncUpTransitions(const std::unordered_map<HWND, RECT>& up);
     void FlyAdopted(const std::vector<HWND>& flyIn);
+    void InterceptMinimize(HWND window);
     bool Animate(double nowMs);                  // steps the cards; true while any moves
     float Reveal(int index, double nowMs) const; // how far a card is out of the screen's edge, 0..1
     void UpdateRegion(bool moving);              // clicks around the cards reach what is under them
@@ -305,6 +315,10 @@ private:
         auto it = pictures_.find(window);
         return it != pictures_.end() && it->second.picture && it->second.picture->ok;
     }
+    bool HasItem(HWND window) const
+    {
+        return std::ranges::any_of(items_, [window](const TaskItem& t) { return std::ranges::find(t.windows, window) != t.windows.end(); });
+    }
     bool InStage(HWND window) const
     {
         return std::ranges::any_of(items_, [this, window](const TaskItem& t) {
@@ -327,7 +341,6 @@ private:
     bool enabled_ = false, suspended_ = false, onRight_ = false, autoHide_ = false, minimizeToStrip_ = false, dragMerge_ = true, closeButton_ = true,
          scrollWrap_ = true, avoid_ = true, notFullscreen_ = true;
     StageDisplaySavedState suspendedState_;
-    std::vector<StageSavedWindow> suspendedStage_;
     int closeHot_ = -1, closePressed_ = -1; // the card whose close button is under the pointer, pressed
     BarEdge barEdge_ = BarEdge::Bottom;
     std::unordered_map<HWND, RECT> up_; // the stage's windows up on this screen at the last look, and where (px)
@@ -384,11 +397,14 @@ private:
     StageDesktopStowState desktopStow_{};
     bool covered_ = false;
     ULONGLONG coveredAt_ = 0;
+    HWND warmWindow_ = nullptr;
+    uint64_t warmGen_ = 0;
     std::mutex actionLock_;
     std::condition_variable actionCv_;
     std::deque<Action> actions_;
     bool actionStop_ = false;
     std::thread actionWorker_;
+    StageMinIntercept minIntercept_;
 };
 
 } // namespace atrium

@@ -236,46 +236,46 @@ QueryContext PipeServer::ResolveClientPrivacyContext(HANDLE pipe) const
     return ctx;
 }
 
-void PipeServer::HandleRequestMessage(HANDLE pipe, OVERLAPPED& ov, const std::vector<uint8_t>& raw, std::optional<QueryContext>& cachedPrivacyCtx,
+bool PipeServer::HandleRequestMessage(HANDLE pipe, OVERLAPPED& ov, const std::vector<uint8_t>& raw, std::optional<QueryContext>& cachedPrivacyCtx,
                                       uint32_t& clientProtocol) const
 {
     MessageType type{};
     if (!PeekMessageType(raw.data(), raw.size(), type))
-        return;
+        return true;
 
     if (type == MessageType::ClientHello) {
         ClientHelloMsg hello{};
         if (DecodeClientHello(raw.data(), raw.size(), hello))
             clientProtocol = std::clamp(hello.protocolVersion, kProtocolVersionV1, kProtocolVersion);
-        return;
+        return true;
     }
 
     std::vector<uint8_t> replyBytes;
     if (type == MessageType::StatusRequest) {
         if (!DecodeStatusRequest(raw.data(), raw.size()))
-            return;
+            return true;
         StatusReplyMsg status = config_.onStatus ? config_.onStatus() : StatusReplyMsg{};
         status.protocolVersion = clientProtocol;
-        if (EncodeStatusReply(status, replyBytes, clientProtocol))
-            SendPipeMessage(pipe, ov, stopEvent_, kPipeIoTimeoutMs, replyBytes);
-        return;
+        if (!EncodeStatusReply(status, replyBytes, clientProtocol))
+            return false;
+        return SendPipeMessage(pipe, ov, stopEvent_, kPipeIoTimeoutMs, replyBytes);
     }
 
     if (type == MessageType::OpenedRequest) {
         OpenedRequestMsg opened;
         if (!DecodeOpenedRequest(raw.data(), raw.size(), opened))
-            return;
+            return true;
         if (!cachedPrivacyCtx.has_value())
             cachedPrivacyCtx = ResolveClientPrivacyContext(pipe);
         if (config_.onOpened)
             config_.onOpened(opened, *cachedPrivacyCtx);
-        return;
+        return true;
     }
 
     if (type == MessageType::QueryRequest) {
         QueryRequestMsg req;
         if (!DecodeQueryRequest(raw.data(), raw.size(), req))
-            return;
+            return true;
         if (!cachedPrivacyCtx.has_value())
             cachedPrivacyCtx = ResolveClientPrivacyContext(pipe);
         QueryReplyMsg reply;
@@ -283,9 +283,11 @@ void PipeServer::HandleRequestMessage(HANDLE pipe, OVERLAPPED& ov, const std::ve
             reply = config_.onQuery(req, *cachedPrivacyCtx);
         else
             reply.requestId = req.requestId;
-        if (EncodeQueryReply(reply, replyBytes))
-            SendPipeMessage(pipe, ov, stopEvent_, kPipeIoTimeoutMs, replyBytes);
+        if (!EncodeQueryReply(reply, replyBytes))
+            return false;
+        return SendPipeMessage(pipe, ov, stopEvent_, kPipeIoTimeoutMs, replyBytes);
     }
+    return true;
 }
 
 void PipeServer::ServeConnectedClient(HANDLE pipe, OVERLAPPED& ov) const
@@ -293,11 +295,14 @@ void PipeServer::ServeConnectedClient(HANDLE pipe, OVERLAPPED& ov) const
     std::vector<uint8_t> raw;
     std::optional<QueryContext> cachedPrivacyCtx;
     uint32_t clientProtocol = kProtocolVersionV1;
+    const DWORD idleTimeout = config_.idleTimeoutMs > 0 ? config_.idleTimeoutMs : kPipeIoTimeoutMs;
+
     while (WaitForSingleObject(stopEvent_, 0) == WAIT_TIMEOUT) {
         DWORD err = ERROR_SUCCESS;
-        if (!ReceivePipeMessage(pipe, ov, stopEvent_, kPipeIoTimeoutMs, raw, &err))
+        if (!ReceivePipeMessage(pipe, ov, stopEvent_, idleTimeout, raw, &err))
             break;
-        HandleRequestMessage(pipe, ov, raw, cachedPrivacyCtx, clientProtocol);
+        if (!HandleRequestMessage(pipe, ov, raw, cachedPrivacyCtx, clientProtocol))
+            break;
     }
     DisconnectNamedPipe(pipe);
 }

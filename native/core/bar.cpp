@@ -36,6 +36,8 @@ constexpr wchar_t kInputClass[] = L"AtriumBarInput";
 
 std::map<HWINEVENTHOOK, Bar*> g_guards; // each display has its own stacking guard
 std::atomic<uint64_t> g_nextDropBarId{1};
+std::atomic<bool> g_renderDumpInFlight{false};
+std::atomic<uint64_t> g_renderDumpSeq{0};
 struct CaptureWindows {
     HWND visual, input, genieOverlay;
     bool visible;
@@ -180,6 +182,7 @@ Bar::Bar(HINSTANCE instance, bool debugCapturable, std::wstring display)
     input_ = CreateWindowExW( // NOLINT(cppcoreguidelines-prefer-member-initializer): after RegisterClasses
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, kInputClass, L"Atrium Bar Input", WS_POPUP, 0, 0, 1, 1, nullptr,
         nullptr, instance, nullptr);
+    RegisterTouchWindow(input_, TWF_WANTPALM);
     SetWindowLongPtrW(input_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     SetWindowLongPtrW(input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Bar::InputProc));
     SetWindowLongPtrW(visual_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
@@ -268,6 +271,12 @@ Bar::~Bar()
         OleUninitialize();
 }
 
+void Bar::ReleaseAppBar()
+{
+    if (appBar_.Active() && appBar_.Release(input_, kAppBarRemoveTimer, kGuardMs, true))
+        Log(L"bar: screen strip given back");
+}
+
 void Bar::DetachInput()
 {
     inputDetached_ = true;
@@ -275,14 +284,15 @@ void Bar::DetachInput()
     UninstallStackingHooks();
     if (input_) {
         for (UINT_PTR id : {kTooltipTimer, kFileHoverTimer, kGuardTimer, kSlideTimer, kPointerTimer, kDisplayTimer, kCoverTimer, kNearTimer, kRenderWatchTimer,
-                            kAppBarRemoveTimer})
+                            kAppBarRemoveTimer, kTouchHoldTimer})
             KillTimer(input_, id);
         if (GetCapture() == input_)
             ReleaseCapture();
     }
+    nearTimerMs_ = 0;
     if (tooltip_)
         tooltip_->Hide(false);
-    if (appBar_ || appBarRemovePending_)
+    if (appBar_.Active())
         UpdateAppBar(nullptr, RECT{}, 0);
 }
 
@@ -290,8 +300,7 @@ void Bar::OnTaskbarCreated()
 {
     if (inputDetached_)
         return;
-    appBarNeedsReRegister_ = true;
-    appBarWant_ = RECT{};
+    appBar_.MarkNeedsReRegister();
     Relayout();
 }
 
@@ -358,104 +367,22 @@ LRESULT CALLBACK Bar::VisualProc(HWND h, UINT m, WPARAM w, LPARAM l)
 // `monitor`); 0 gives it back. Windows keeps the work area: maximized windows end before the bar.
 void Bar::UpdateAppBar(HMONITOR monitor, RECT bounds, int reserve, bool reRegister)
 {
-    APPBARDATA abd{sizeof(abd)};
-    abd.hWnd = input_;
-    HWND currentTray = ShellTaskbar();
-    DWORD currentPid = 0;
-    if (currentTray)
-        GetWindowThreadProcessId(currentTray, &currentPid);
     if (reserve <= 0 || !monitor) {
-        if (!appBar_ && !appBarRemovePending_)
-            return;
-        const bool shellGoneOrReplaced = !currentTray || currentTray != appBarShellTray_ || (appBarShellPid_ != 0 && currentPid != appBarShellPid_);
-        UINT_PTR out = 0;
-        const bool clearRegistration = TryAppBarMessage(ABM_REMOVE, abd, out) || shellGoneOrReplaced || inputDetached_;
-        appBarReserved_ = 0;
-        appBarMonitor_ = nullptr;
-        appBarRect_ = RECT{};
-        appBarWant_ = RECT{};
-        if (!clearRegistration) {
-            appBarRemovePending_ = true;
-            if (!inputDetached_ && input_)
-                SetTimer(input_, kAppBarRemoveTimer, kGuardMs, nullptr);
-            return;
-        }
-        appBar_ = false;
-        appBarNeedsReRegister_ = false;
-        appBarRemovePending_ = false;
-        appBarShellTray_ = nullptr;
-        appBarShellPid_ = 0;
-        if (input_)
-            KillTimer(input_, kAppBarRemoveTimer);
-        Log(L"bar: screen strip given back");
+        if (appBar_.Release(input_, inputDetached_ ? 0 : kAppBarRemoveTimer, kGuardMs, inputDetached_))
+            Log(L"bar: screen strip given back");
         return;
     }
-    appBarRemovePending_ = false;
-    if (input_)
-        KillTimer(input_, kAppBarRemoveTimer);
-    const bool sameConfirmedShell =
-        appBar_ && appBarShellTray_ != nullptr && currentTray == appBarShellTray_ && currentPid != 0 && currentPid == appBarShellPid_;
-    if (!sameConfirmedShell || reRegister || appBarNeedsReRegister_) {
-        abd.uCallbackMessage = AppBarNotice();
-        UINT_PTR out = 0;
-        if (!TryAppBarMessage(ABM_NEW, abd, out)) {
-            appBarNeedsReRegister_ = true;
-            return;
-        }
-        if (out != 0) {
-            appBar_ = true;
-            appBarNeedsReRegister_ = false;
-            appBarShellTray_ = currentTray;
-            appBarShellPid_ = currentPid;
-            appBarRect_ = RECT{};
-            appBarWant_ = RECT{};
-        } else if (sameConfirmedShell) {
-            appBarNeedsReRegister_ = false;
-        } else {
-            appBar_ = false;
-            appBarShellTray_ = nullptr;
-            appBarShellPid_ = 0;
-            appBarNeedsReRegister_ = true;
-            return;
-        }
-    }
-    const EdgeFrame frame{edge_, bounds};
-    const RECT want = frame.ToArea(RECT{0, LONG(frame.Across()) - reserve, LONG(frame.Along()), LONG(frame.Across())});
-    if (sameConfirmedShell && !reRegister && appBarMonitor_ == monitor && appBarEdge_ == edge_ && EqualRect(&appBarWant_, &want))
-        return;
-    constexpr UINT kAppBarEdge[] = {ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT}; // in BarEdge's order
-    abd.uEdge = kAppBarEdge[int(edge_)];
-    abd.rc = want;
-    UINT_PTR queryOut = 0, setOut = 0;
-    if (!TryAppBarMessage(ABM_QUERYPOS, abd, queryOut)) { // inside another app bar (the system taskbar, if shown) on the same edge
-        appBarNeedsReRegister_ = true;
-        return;
-    }
-    RECT rc = frame.FromArea(abd.rc);
-    rc.top = rc.bottom - reserve;
-    abd.rc = frame.ToArea(rc);
-    if (!TryAppBarMessage(ABM_SETPOS, abd, setOut)) {
-        appBarNeedsReRegister_ = true;
-        return;
-    }
-    const RECT granted = frame.FromArea(abd.rc);
-    const bool exact = EqualRect(&abd.rc, &want) != FALSE;
-    const bool changed = appBarMonitor_ != monitor || appBarEdge_ != edge_ || !EqualRect(&appBarRect_, &abd.rc);
-    appBarRect_ = abd.rc;
-    // Leave appBarWant_ empty when clipped so the next relayout reclaims the full edge once Explorer releases it.
-    appBarWant_ = exact ? want : RECT{};
-    appBarReserved_ = int(std::max(0L, granted.bottom - granted.top));
-    appBarMonitor_ = monitor;
-    appBarEdge_ = edge_;
-    if (changed) {
-        if (!exact) {
+    const AppBarReserveResult res = appBar_.Reserve(input_, AppBarNotice(), kAppBarRemoveTimer, monitor, edge_, bounds, reserve, reRegister);
+    if (res.ok && res.changed) {
+        const RECT granted = appBar_.Rect();
+        if (!res.exact) {
             MONITORINFO mi{sizeof(mi)};
             GetMonitorInfoW(monitor, &mi);
-            Log(L"bar: appbar granted (%ld,%ld,%ld,%ld) != want (%ld,%ld,%ld,%ld), monitor (%ld,%ld,%ld,%ld), work (%ld,%ld,%ld,%ld)", abd.rc.left, abd.rc.top,
-                abd.rc.right, abd.rc.bottom, want.left, want.top, want.right, want.bottom, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right,
-                mi.rcMonitor.bottom, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
+            Log(L"bar: appbar granted (%ld,%ld,%ld,%ld) != want (%ld,%ld,%ld,%ld), monitor (%ld,%ld,%ld,%ld), work (%ld,%ld,%ld,%ld)", granted.left,
+                granted.top, granted.right, granted.bottom, res.want.left, res.want.top, res.want.right, res.want.bottom, mi.rcMonitor.left, mi.rcMonitor.top,
+                mi.rcMonitor.right, mi.rcMonitor.bottom, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
         }
-        Log(L"bar: keeps %d px of the screen's %s edge (always shown)", appBarReserved_, settings_.barEdge.c_str());
+        Log(L"bar: keeps %d px of the screen's %s edge (always shown)", appBar_.Reserved(), settings_.barEdge.c_str());
     }
 }
 
@@ -476,6 +403,14 @@ void Bar::Apply(const Settings& s)
         HideTooltip();
     }
     settings_ = s;
+    if (!settings_.touchGestures) {
+        if (input_)
+            KillTimer(input_, kTouchHoldTimer);
+        touch_.Cancel();
+        touchActive_ = false;
+        suppressTouchMouse_ = false;
+        touchPressed_.clear();
+    }
     if (displays_.empty())
         ReadDisplays();
     if (changed)
@@ -581,14 +516,17 @@ void Bar::SetItems(std::vector<TaskItem> items)
 {
     // Title changes (a browser switching tabs) only affect the tooltips; skip
     // the relayout and the redraw unless something visible changed.
-    auto visible = [](const std::vector<TaskItem>& v) {
-        std::wstring sig;
-        for (const auto& t : v)
-            sig += t.key + L"|" + std::to_wstring(!t.windows.empty()) + std::to_wstring(t.active) + std::to_wstring(t.attention) + L"|" +
-                   std::to_wstring(t.badge) + L"|" + std::to_wstring(t.iconVersion) + L"\n";
-        return sig;
-    };
-    bool same = visible(items) == visible(allItems_);
+    const bool wasHidden = visible_ && !ShownOnScreen() && !allItems_.empty();
+    if (wasHidden && onAttentionRise) {
+        for (const auto& n : items) {
+            if (!n.attention)
+                continue;
+            const auto old = std::ranges::find_if(allItems_, [&](const TaskItem& t) { return t.key == n.key; });
+            if (old == allItems_.end() || !old->attention)
+                onAttentionRise(n.key);
+        }
+    }
+    bool same = AreBarItemListsVisuallyEqual(items, allItems_);
     allItems_ = std::move(items);
     if (filterTasks_)
         same = false; // monitor membership can change without the group's window count changing
@@ -714,6 +652,7 @@ void Bar::ClearGenieFlights()
     {
         std::lock_guard g(genieLock_);
         genieScene_.flights.clear();
+        genieScene_.primes.clear();
         genieScene_.cutoutRects.clear();
         genieScene_.overlayBounds = {};
         genieScene_.overlayHwnd = nullptr;
@@ -732,8 +671,9 @@ void Bar::NotifyGenieDeviceLost()
         std::lock_guard g(genieLock_);
         hwnd = genieOverlay_;
         epoch = genieEpoch_;
-        hadFlights = !genieScene_.flights.empty();
+        hadFlights = !genieScene_.flights.empty() || !genieScene_.primes.empty();
         genieScene_.flights.clear();
+        genieScene_.primes.clear();
         ++genieScene_.seq;
         genieSeq_.store(genieScene_.seq, std::memory_order_release);
     }
@@ -840,6 +780,8 @@ void Bar::UpdateAutoHide()
         Publish();
     }
     UpdateNearWatch();
+    if (onShown)
+        onShown();
     if (visible_ && !ScanAboveVisual(BarRect(), ShellTaskbar(), revealed_ || (settings_.autoHide == L"never" && !settings_.barFullscreenHide)).ignoredCover)
         Raise();
 }
@@ -1069,15 +1011,42 @@ void Bar::WatchRender()
     const ULONGLONG now = GetTickCount64();
     if (renderHangReported_ || !beat || now - beat < kRenderHangMs || !render_.joinable())
         return;
+    if (g_renderDumpInFlight.exchange(true, std::memory_order_acq_rel))
+        return;
     renderHangReported_ = true;
+    const DWORD tid = GetThreadId(render_.native_handle());
+    const ULONGLONG stalledMs = now - beat;
     SYSTEMTIME t{};
     GetLocalTime(&t);
-    const std::wstring name = FormatCrashDumpName(t, GetCurrentProcessId());
-    const CrashDumpResult dump = WriteCrashDump((DataDirectory() + L"\\logs").c_str(), name.c_str(), GetThreadId(render_.native_handle()), nullptr);
-    if (dump.wroteDump)
-        Log(L"render: no pass for %llu ms, the thread is stuck; its stack is in %s", now - beat, name.c_str());
+    const uint64_t seq = g_renderDumpSeq.fetch_add(1, std::memory_order_relaxed) % 1000;
+    wchar_t suffix[16]{};
+    swprintf_s(suffix, L"%03u%03llu.dmp", static_cast<unsigned>(t.wMilliseconds), static_cast<unsigned long long>(seq));
+    std::wstring name = FormatCrashDumpName(t, GetCurrentProcessId());
+    if (name.ends_with(L".dmp"))
+        name.replace(name.size() - 4, 4, suffix);
     else
-        Log(L"render: no pass for %llu ms, the thread is stuck; no dump (%lu)", now - beat, dump.error);
+        name += suffix;
+    struct RenderDumpJob {
+        DWORD tid = 0;
+        std::wstring logDir;
+        std::wstring name;
+        ULONGLONG stalledMs = 0;
+    };
+    auto job = std::make_unique<RenderDumpJob>(RenderDumpJob{tid, DataDirectory() + L"\\logs", std::move(name), stalledMs});
+    auto cb = [](PTP_CALLBACK_INSTANCE, PVOID ctx) {
+        std::unique_ptr<RenderDumpJob> j(static_cast<RenderDumpJob*>(ctx));
+        const CrashDumpResult dump = WriteCrashDump(j->logDir.c_str(), j->name.c_str(), j->tid, nullptr);
+        g_renderDumpInFlight.store(false, std::memory_order_release);
+        if (dump.wroteDump)
+            Log(L"render: no pass for %llu ms, the thread is stuck; its stack is in %s", j->stalledMs, j->name.c_str());
+        else
+            Log(L"render: no pass for %llu ms, the thread is stuck; no dump (%lu)", j->stalledMs, dump.error);
+    };
+    if (TrySubmitThreadpoolCallback(cb, job.get(), nullptr)) {
+        [[maybe_unused]] RenderDumpJob* raw = job.release();
+    } else {
+        g_renderDumpInFlight.store(false, std::memory_order_release);
+    }
 }
 
 } // namespace atrium

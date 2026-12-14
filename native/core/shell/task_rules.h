@@ -5,6 +5,7 @@
 #include "shell/messengers.h"
 
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <array>
@@ -531,6 +532,12 @@ inline bool PinMatchesSubdirLauncherExe(const std::wstring& pinExePath, const st
     return !pinRoot.empty() && pinRoot == winRoot;
 }
 
+// Win+D can cloak a full-screen player without minimizing it. Never admit a prelaunched app or a window from another desktop.
+inline bool KeepCloakedTask(DWORD cloak, bool knownWindow, bool iconic, bool currentDesktop)
+{
+    return cloak == DWM_CLOAKED_SHELL && (knownWindow || iconic) && currentDesktop;
+}
+
 inline bool IsTaskbarWindowCandidate(LONG_PTR style, LONG_PTR exStyle, bool hasOwner, bool iconic, LONG width, LONG height)
 {
     if ((exStyle & WS_EX_TRANSPARENT) && (exStyle & WS_EX_LAYERED))
@@ -864,6 +871,23 @@ inline std::string SelectPackagedAppIdFromManifest(std::string_view xml, std::st
     return bestAny;
 }
 
+// Explorer can show its first folder behind the window that was active at the click.
+// Consume the request once, and never follow the user to another foreground window.
+struct ExplorerLaunchFocus {
+    HWND previous = nullptr;
+    ULONGLONG deadline = 0;
+
+    bool Take(HWND foreground, HWND folder, ULONGLONG now)
+    {
+        if (foreground != previous || now >= deadline)
+            previous = nullptr;
+        if (!previous || !folder)
+            return false;
+        previous = nullptr;
+        return true;
+    }
+};
+
 // Bounded exponential backoff for re-identifying live top-level windows whose
 // initial process/app-id lookup returned empty (startup race / transient block).
 struct TaskReidentifyPolicy {
@@ -898,5 +922,17 @@ struct TaskReidentifyPolicy {
 };
 
 inline bool NeedsTaskReidentify(bool hasAumid, bool hasExePath) { return !hasAumid && !hasExePath; }
+
+// When WM_SYSCOMMAND(SC_MINIMIZE) times out or is ignored by a custom-frame app (e.g. ChatGPT/Codex),
+// fall back to ShowWindowAsync(SW_MINIMIZE) unless the window already minimized, hid to tray, or is
+// blocked by a modal dialog.
+inline bool ShouldFallbackMinimizeAfterSysCommand(bool sent, bool validWindow, bool visible, bool iconic, bool enabled, bool sameActivePopup)
+{
+    if (!validWindow || !visible || iconic)
+        return false;
+    if (!sent)
+        return true;
+    return enabled && sameActivePopup;
+}
 
 } // namespace atrium

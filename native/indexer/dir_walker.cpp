@@ -126,6 +126,84 @@ void RebuildDirectoryIndex(std::wstring_view normalized, DirectoryIndex& index, 
         onMutated();
 }
 
+template<class OnEntry>
+void WalkDiskSubtree(std::wstring_view rootPath, uint64_t startParentFrn, std::wstring_view startRelDir, HANDLE stopEvent, OnEntry&& onEntry)
+{
+    struct PendingDir {
+        uint64_t frn = 0;
+        std::wstring relPath;
+    };
+
+    std::deque<PendingDir> queue;
+    queue.push_back(PendingDir{startParentFrn, std::wstring(startRelDir)});
+
+    while (!queue.empty()) {
+        if (IsStopRequested(stopEvent))
+            return;
+        const PendingDir cur = std::move(queue.front());
+        queue.pop_front();
+
+        const std::wstring fullDir = JoinPath(rootPath, cur.relPath);
+        const std::wstring pattern = fullDir + L"\\*";
+
+        WIN32_FIND_DATAW data{};
+        const ScopedFindHandle find(FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH));
+        if (find.handle == INVALID_HANDLE_VALUE)
+            continue;
+
+        do {
+            if (IsStopRequested(stopEvent))
+                return;
+            if (IsDotOrDotDot(data.cFileName))
+                continue;
+
+            const std::wstring_view name(data.cFileName);
+            const bool isDir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const bool isReparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            const uint8_t flags = FlagsFromWin32Attributes(data.dwFileAttributes, true);
+            const uint64_t size = isDir ? 0 : ((static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
+            const uint64_t mtime = PackFileTime(data.ftLastWriteTime);
+
+            std::wstring childRel = cur.relPath.empty() ? std::wstring(name) : (cur.relPath + L"\\" + std::wstring(name));
+            const uint64_t frn = onEntry(cur.frn, childRel, name, flags, size, mtime);
+
+            if (isDir && !isReparse)
+                queue.push_back(PendingDir{frn, std::move(childRel)});
+        } while (FindNextFileW(find.handle, &data));
+    }
+}
+
+void ApplyRdcBatchAndSubtrees(std::wstring_view normalized, const std::vector<RdcEvent>& events, DirectoryIndex& index, std::shared_mutex& storeMutex,
+                              HANDLE stopEvent, std::wstring& pendingRenameOld, const std::function<void()>& onMutated)
+{
+    std::vector<std::wstring> newSubtrees;
+    {
+        std::unique_lock lock(storeMutex);
+        for (const RdcEvent& ev : events)
+            index.ApplyChange(ev.action, ev.relPath, pendingRenameOld, &newSubtrees);
+        index.MutableStore().CompactPoolIfNeeded();
+    }
+    if (!newSubtrees.empty()) {
+        std::vector<DirectoryIndex::WalkedSubtreeEntry> walked;
+        for (const std::wstring& relDir : newSubtrees) {
+            if (IsStopRequested(stopEvent))
+                break;
+            WalkDiskSubtree(normalized, 0, relDir, stopEvent,
+                            [&walked](uint64_t, const std::wstring& childRel, std::wstring_view, uint8_t flags, uint64_t size, uint64_t mtime) {
+                                walked.push_back(DirectoryIndex::WalkedSubtreeEntry{childRel, FoldString(childRel), flags, size, mtime});
+                                return 0ULL;
+                            });
+        }
+        if (!IsStopRequested(stopEvent) && !walked.empty()) {
+            std::unique_lock lock(storeMutex);
+            if (!IsStopRequested(stopEvent))
+                index.IngestWalkedSubtree(walked);
+        }
+    }
+    if (onMutated)
+        onMutated();
+}
+
 } // namespace
 
 bool DirectoryIndex::WalkFull(std::wstring_view rootPath, const DirWalkOptions& options)
@@ -162,58 +240,14 @@ bool DirectoryIndex::WalkFull(std::wstring_view rootPath, const DirWalkOptions& 
 
 void DirectoryIndex::WalkSubtree(uint64_t startParentFrn, std::wstring_view startRelDir, HANDLE stopEvent)
 {
-    struct PendingDir {
-        uint64_t frn = 0;
-        std::wstring relPath;
-    };
-
-    std::deque<PendingDir> queue;
-    queue.push_back(PendingDir{startParentFrn, std::wstring(startRelDir)});
-
-    while (!queue.empty()) {
-        if (IsStopRequested(stopEvent))
-            return;
-        const PendingDir cur = std::move(queue.front());
-        queue.pop_front();
-
-        const std::wstring fullDir = JoinPath(store_.RootPath(), cur.relPath);
-        const std::wstring pattern = fullDir + L"\\*";
-
-        WIN32_FIND_DATAW data{};
-        const ScopedFindHandle find(FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH));
-        if (find.handle == INVALID_HANDLE_VALUE)
-            continue;
-
-        do {
-            if (IsStopRequested(stopEvent))
-                return;
-            if (IsDotOrDotDot(data.cFileName))
-                continue;
-
-            const std::wstring_view name(data.cFileName);
-            const bool isDir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            const bool isReparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            const uint8_t flags = FlagsFromWin32Attributes(data.dwFileAttributes, true);
-            const uint64_t size = isDir ? 0 : ((static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
-            const uint64_t mtime = PackFileTime(data.ftLastWriteTime);
-
-            const std::wstring childRel = cur.relPath.empty() ? std::wstring(name) : (cur.relPath + L"\\" + std::wstring(name));
-            const std::wstring foldedRel = FoldString(childRel);
-
-            uint64_t frn = 0;
-            const auto existing = pathToFrn_->find(foldedRel);
-            if (existing != pathToFrn_->end()) {
-                frn = existing->second;
-            } else {
-                frn = nextFrn_++;
-                (*pathToFrn_)[foldedRel] = frn;
-            }
-            store_.Upsert(frn, cur.frn, name, flags, size, mtime);
-
-            if (isDir && !isReparse)
-                queue.push_back(PendingDir{frn, childRel});
-        } while (FindNextFileW(find.handle, &data));
-    }
+    WalkDiskSubtree(store_.RootPath(), startParentFrn, startRelDir, stopEvent,
+                    [this](uint64_t parentFrn, const std::wstring& childRel, std::wstring_view name, uint8_t flags, uint64_t size, uint64_t mtime) {
+                        auto [it, inserted] = pathToFrn_->try_emplace(FoldString(childRel), nextFrn_);
+                        if (inserted)
+                            ++nextFrn_;
+                        store_.Upsert(it->second, parentFrn, name, flags, size, mtime);
+                        return it->second;
+                    });
 }
 
 uint64_t DirectoryIndex::EnsureDirectoryChain(std::wstring_view relDir)
@@ -244,10 +278,46 @@ uint64_t DirectoryIndex::EnsureDirectoryChain(std::wstring_view relDir)
     return frn;
 }
 
+void DirectoryIndex::IngestWalkedSubtree(const std::vector<WalkedSubtreeEntry>& entries)
+{
+    if (!pathToFrn_)
+        pathToFrn_ = std::make_unique<std::unordered_map<std::wstring, uint64_t>>();
+
+    for (const WalkedSubtreeEntry& entry : entries) {
+        const std::wstring_view rel(entry.relPath);
+        const size_t slash = rel.rfind(L'\\');
+        const uint64_t parentFrn = (slash == std::wstring_view::npos) ? kRootFrn : EnsureDirectoryChain(rel.substr(0, slash));
+        const std::wstring_view name = (slash == std::wstring_view::npos) ? rel : rel.substr(slash + 1);
+
+        uint64_t frn = 0;
+        const auto existing = pathToFrn_->find(entry.foldedRelPath);
+        if (existing != pathToFrn_->end()) {
+            frn = existing->second;
+        } else {
+            frn = nextFrn_++;
+            (*pathToFrn_)[entry.foldedRelPath] = frn;
+        }
+        store_.Upsert(frn, parentFrn, name, entry.flags, entry.size, entry.mtime);
+    }
+    store_.CompactPoolIfNeeded();
+}
+
 void DirectoryIndex::RemoveSubtreeByRelPath(std::wstring_view foldedRel)
 {
     if (!pathToFrn_ || foldedRel.empty())
         return;
+    const auto it = pathToFrn_->find(std::wstring(foldedRel));
+    if (it == pathToFrn_->end())
+        return;
+
+    const FileRecord* rec = store_.Find(it->second);
+    const bool isFolder = (rec != nullptr) && ((rec->flags & kFlagFolder) != 0);
+    if (!isFolder) {
+        store_.Remove(it->second);
+        pathToFrn_->erase(it);
+        return;
+    }
+
     const std::wstring prefix = std::wstring(foldedRel) + L"\\";
     std::vector<std::wstring> toErase;
     for (const auto& [key, frn] : *pathToFrn_) {
@@ -260,10 +330,20 @@ void DirectoryIndex::RemoveSubtreeByRelPath(std::wstring_view foldedRel)
         pathToFrn_->erase(k);
 }
 
-void DirectoryIndex::RenameSubtreePathKeys(std::wstring_view oldFoldedRel, std::wstring_view newFoldedRel)
+void DirectoryIndex::RenameSubtreePathKeys(std::wstring_view oldFoldedRel, std::wstring_view newFoldedRel, bool isFolder)
 {
     if (!pathToFrn_ || oldFoldedRel == newFoldedRel)
         return;
+    if (!isFolder) {
+        const auto it = pathToFrn_->find(std::wstring(oldFoldedRel));
+        if (it != pathToFrn_->end()) {
+            const uint64_t frn = it->second;
+            pathToFrn_->erase(it);
+            (*pathToFrn_)[std::wstring(newFoldedRel)] = frn;
+        }
+        return;
+    }
+
     const std::wstring oldPrefix = std::wstring(oldFoldedRel) + L"\\";
     std::vector<std::pair<std::wstring, std::pair<std::wstring, uint64_t>>> moved;
     for (const auto& [key, frn] : *pathToFrn_) {
@@ -280,7 +360,7 @@ void DirectoryIndex::RenameSubtreePathKeys(std::wstring_view oldFoldedRel, std::
         (*pathToFrn_)[std::move(pairVal.first)] = pairVal.second;
 }
 
-void DirectoryIndex::UpsertFromDisk(std::wstring_view relPath, bool walkIfNewDir)
+void DirectoryIndex::UpsertFromDisk(std::wstring_view relPath, bool walkIfNewDir, std::vector<std::wstring>* newSubtreesOut)
 {
     if (!pathToFrn_)
         pathToFrn_ = std::make_unique<std::unordered_map<std::wstring, uint64_t>>();
@@ -307,11 +387,15 @@ void DirectoryIndex::UpsertFromDisk(std::wstring_view relPath, bool walkIfNewDir
         (*pathToFrn_)[foldedRel] = frn;
     store_.Upsert(frn, parentFrn, name, flags, size, mtime);
 
-    if (walkIfNewDir && isDir && !isReparse && !existed)
-        WalkSubtree(frn, relPath, nullptr);
+    if (walkIfNewDir && isDir && !isReparse && !existed) {
+        if (newSubtreesOut != nullptr)
+            newSubtreesOut->emplace_back(relPath);
+        else
+            WalkSubtree(frn, relPath, nullptr);
+    }
 }
 
-void DirectoryIndex::ApplyChange(DWORD action, std::wstring_view rawRelPath, std::wstring& pendingRenameOldRel)
+void DirectoryIndex::ApplyChange(DWORD action, std::wstring_view rawRelPath, std::wstring& pendingRenameOldRel, std::vector<std::wstring>* newSubtreesOut)
 {
     const std::wstring relPath = CleanRelativePath(rawRelPath);
     if (relPath.empty())
@@ -329,9 +413,13 @@ void DirectoryIndex::ApplyChange(DWORD action, std::wstring_view rawRelPath, std
         const std::wstring oldRel = std::move(pendingRenameOldRel);
         pendingRenameOldRel.clear();
         const std::wstring oldFolded = FoldString(oldRel);
-        const auto it = (!oldRel.empty() && pathToFrn_) ? pathToFrn_->find(oldFolded) : std::unordered_map<std::wstring, uint64_t>::iterator{};
-        if (oldRel.empty() || !pathToFrn_ || it == pathToFrn_->end()) {
-            UpsertFromDisk(relPath, true);
+        if (oldRel.empty() || !pathToFrn_) {
+            UpsertFromDisk(relPath, true, newSubtreesOut);
+            return;
+        }
+        const auto it = pathToFrn_->find(oldFolded);
+        if (it == pathToFrn_->end()) {
+            UpsertFromDisk(relPath, true, newSubtreesOut);
             return;
         }
         const uint64_t frn = it->second;
@@ -351,15 +439,15 @@ void DirectoryIndex::ApplyChange(DWORD action, std::wstring_view rawRelPath, std
             mtime = PackFileTime(attrs.ftLastWriteTime);
         }
         store_.Upsert(frn, newParentFrn, newName, flags, size, mtime);
-        RenameSubtreePathKeys(oldFolded, FoldString(relPath));
+        RenameSubtreePathKeys(oldFolded, FoldString(relPath), (flags & kFlagFolder) != 0);
         return;
     }
     if (action == FILE_ACTION_ADDED) {
-        UpsertFromDisk(relPath, true);
+        UpsertFromDisk(relPath, true, newSubtreesOut);
         return;
     }
     if (action == FILE_ACTION_MODIFIED)
-        UpsertFromDisk(relPath, false);
+        UpsertFromDisk(relPath, false, newSubtreesOut);
 }
 
 void RunDirectoryWatchLoop(std::wstring_view rootPath, DirectoryIndex& index, std::shared_mutex& storeMutex, HANDLE stopEvent,
@@ -431,16 +519,8 @@ void RunDirectoryWatchLoop(std::wstring_view rootPath, DirectoryIndex& index, st
         }
 
         const std::vector<RdcEvent> events = ParseRdcBuffer(buffer, bytes);
-        if (events.empty())
-            continue;
-        {
-            std::unique_lock lock(storeMutex);
-            for (const RdcEvent& ev : events)
-                index.ApplyChange(ev.action, ev.relPath, pendingRenameOld);
-            index.MutableStore().CompactPoolIfNeeded();
-        }
-        if (onMutated)
-            onMutated();
+        if (!events.empty())
+            ApplyRdcBatchAndSubtrees(normalized, events, index, storeMutex, stopEvent, pendingRenameOld, onMutated);
     }
 }
 
