@@ -27,6 +27,11 @@ std::vector<HKL> LoadedLayouts()
 
 DWORD LayoutId(HKL hkl) { return DWORD(reinterpret_cast<uintptr_t>(hkl) & 0xffffffff); }
 
+// A handle whose high word is 0xF0xx is the input system's stand-in for a language's default layout,
+// not a layout of its own: Windows lists it beside the real handle (en-US: 0xF0010409 beside
+// 0x04090409, both named "US").
+bool IsDefaultLayoutPlaceholder(DWORD layout) { return (HIWORD(layout) & 0xFF00) == 0xF000; }
+
 // The "Layout Text" Windows lists the keyboard layout `id` under, or nothing when it lists none.
 std::wstring LayoutText(WORD id)
 {
@@ -127,9 +132,18 @@ std::vector<InputMethod> InstalledInputMethods()
     }
     // A language whose input methods are text services lists those, not its plain layout
     // (Windows' own switcher does the same): 简体中文 shows 青简 and 搜狗, not "简体中文".
+    // A placeholder stands for its language's default layout, so it is listed only when the
+    // language has no real layout of its own loaded.
+    std::vector<LANGID> realLayoutLanguages;
+    for (HKL hkl : layouts)
+        if (!IsDefaultLayoutPlaceholder(LayoutId(hkl)))
+            realLayoutLanguages.push_back(LOWORD(LayoutId(hkl)));
     for (HKL hkl : layouts) {
-        const LANGID langid = LOWORD(LayoutId(hkl));
+        const DWORD layout = LayoutId(hkl);
+        const LANGID langid = LOWORD(layout);
         if (std::ranges::find(textServiceLanguages, langid) != textServiceLanguages.end())
+            continue;
+        if (IsDefaultLayoutPlaceholder(layout) && std::ranges::find(realLayoutLanguages, langid) != realLayoutLanguages.end())
             continue;
         methods.push_back(InputMethod{LayoutName(hkl), hkl, {}, {}, langid, false});
     }
@@ -146,6 +160,14 @@ const InputMethod* MatchingInputMethod(const std::vector<InputMethod>& methods, 
         } else if (method.hkl && LayoutId(method.hkl) == layout) {
             return &method;
         }
+    }
+    // A window typing through the default-layout placeholder is typing with its language's layout:
+    // the entry listed for that language is the one in use.
+    if (IsDefaultLayoutPlaceholder(layout)) {
+        const LANGID langid = LOWORD(layout);
+        for (const InputMethod& method : methods)
+            if (!method.tsf && method.hkl && LOWORD(LayoutId(method.hkl)) == langid)
+                return &method;
     }
     return nullptr;
 }

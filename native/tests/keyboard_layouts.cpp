@@ -37,6 +37,22 @@ TEST(KeyboardLayoutsTest, LayoutsOfALanguageAreToldApart)
     EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x04070407, nullptr), nullptr) << "another language is none of them";
 }
 
+// Windows lists a language's default layout twice: the real handle and a 0xF0xx stand-in beside it
+// (en-US: 0xF0010409 beside 0x04090409, both named "US"). The stand-in is not a layout of its own.
+TEST(KeyboardLayoutsTest, ADefaultLayoutPlaceholderIsItsLanguagesLayout)
+{
+    const std::vector<atrium::InputMethod> methods{
+        {L"US", LayoutHandle(0x04090409), {}, {}, 0x0409, false},
+        {L"German", LayoutHandle(0x04070407), {}, {}, 0x0407, false},
+    };
+    const atrium::InputMethod* us = atrium::MatchingInputMethod(methods, 0xF0010409, nullptr);
+    ASSERT_NE(us, nullptr);
+    EXPECT_EQ(us->name, L"US") << "the placeholder matches the language's listed layout";
+    EXPECT_EQ(atrium::MatchingInputMethod(methods, 0xF0010407, nullptr), methods.data() + 1) << "so does another language's placeholder";
+    EXPECT_EQ(atrium::MatchingInputMethod(methods, 0xF0010411, nullptr), nullptr) << "a language with no layout listed matches nothing";
+    EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x04090409, nullptr), methods.data()) << "the real handle still matches itself first";
+}
+
 TEST(KeyboardLayoutsTest, ATextServiceIsMatchedByItsProfile)
 {
     constexpr GUID kService{0x12345678, 0x1234, 0x5678, {0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44}};
