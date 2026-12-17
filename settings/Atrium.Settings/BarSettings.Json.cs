@@ -54,7 +54,14 @@ internal sealed partial class BarSettings
             ["launchpadHideLabels"] = LaunchpadHideLabels,
             ["spotlight"] = Spotlight,
             ["showSpotlight"] = ShowSpotlight,
+            ["spotlightWsl"] = SpotlightWsl,
             ["spotlightShortcut"] = SpotlightShortcut,
+            ["sidebar"] = Sidebar,
+            ["sidebarOnLeft"] = SidebarOnLeft,
+            ["sidebarClipboard"] = SidebarClipboard,
+            ["sidebarRecent"] = SidebarRecent,
+            ["sidebarShelf"] = SidebarShelf,
+            ["sidebarShortcut"] = SidebarShortcut,
             ["showNowPlaying"] = ShowNowPlaying,
             ["nowPlayingShowPaused"] = NowPlayingShowPaused,
             ["nowPlayingMotion"] = NowPlayingMotion,
@@ -408,7 +415,7 @@ internal sealed partial class BarSettings
         var menuBarItems = ReadStringArray(o, "menuBarItems", f.MenuBarItems);
         s.MenuBarItems = [.. MenuBarItemIds.Where(id => MenuBarFixedItemIds.Contains(id) || menuBarItems.Contains(id))];
         double rawButton = o?["controlButtonSize"] is JsonValue bv && bv.TryGetValue(out double bx) && double.IsFinite(bx) ? bx : f.ControlButtonSize;
-        s.ControlButtonSize = (int)Math.Round(Math.Clamp(rawButton, 56, 70), MidpointRounding.AwayFromZero);
+        s.ControlButtonSize = (int)Math.Round(Math.Clamp(rawButton, 56, 72), MidpointRounding.AwayFromZero);
         // The rows; before them, a list of modules two to a row (controlModules), read into rows.
         if (o?.ContainsKey("controlRows") == true)
             s.ControlRows = Settings.ControlRows.Normalize(ReadStringArray(o, "controlRows", f.ControlRows));
@@ -503,7 +510,14 @@ internal sealed partial class BarSettings
         s.LaunchpadHideLabels = Flag("launchpadHideLabels", f.LaunchpadHideLabels);
         s.Spotlight = Flag("spotlight", f.Spotlight);
         s.ShowSpotlight = Flag("showSpotlight", f.ShowSpotlight);
+        s.SpotlightWsl = Flag("spotlightWsl", f.SpotlightWsl);
         s.SpotlightShortcut = Str("spotlightShortcut", f.SpotlightShortcut) switch { "ctrl+space" => "ctrl+space", "off" => "off", _ => "alt+space" };
+        s.Sidebar = Flag("sidebar", f.Sidebar);
+        s.SidebarOnLeft = Flag("sidebarOnLeft", f.SidebarOnLeft);
+        s.SidebarClipboard = Flag("sidebarClipboard", f.SidebarClipboard);
+        s.SidebarRecent = Flag("sidebarRecent", f.SidebarRecent);
+        s.SidebarShelf = Flag("sidebarShelf", f.SidebarShelf);
+        s.SidebarShortcut = Str("sidebarShortcut", f.SidebarShortcut) switch { "alt+v" => "alt+v", "off" => "off", _ => "ctrl+alt+v" };
         s.ShowNowPlaying = Flag("showNowPlaying", f.ShowNowPlaying);
         s.NowPlayingShowPaused = Flag("nowPlayingShowPaused", f.NowPlayingShowPaused);
         string motion = Str("nowPlayingMotion", f.NowPlayingMotion);

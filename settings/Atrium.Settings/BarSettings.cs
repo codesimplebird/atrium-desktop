@@ -47,9 +47,9 @@ internal sealed partial class BarSettings
     public GlassMaterial?[] Materials { get; set; } = new GlassMaterial?[MaterialKeys.Length];
     public double Width { get; set; } = 1200;
     public double Height { get; set; } = 60;
-    public double Margin { get; set; } = 10;
+    public double Margin { get; set; } = 12;
     public double IconSize { get; set; } = 30;
-    public double IconSpacing { get; set; } = 5;       // DIP between neighbouring icon plates (apps and right-hand entries)
+    public double IconSpacing { get; set; } = 4;       // DIP between neighbouring icon plates (apps and right-hand entries)
     public double Magnify { get; set; } = 1.7;         // icon scale under the pointer, 1 = off
     public bool HoverRise { get; set; }               // glass follows the magnification wave (off unless chosen)
     public bool RiseNear { get; set; } = true;         // and for a pointer resting just above the bar
@@ -84,8 +84,15 @@ internal sealed partial class BarSettings
     public bool LaunchpadHideLabels { get; set; }      // hide app/folder names under Launchpad tiles
     public bool Spotlight { get; set; } = true;            // Spotlight: apps, settings, files and folders
     public bool ShowSpotlight { get; set; } = true;
+    public bool SpotlightWsl { get; set; } = true;
     public bool SpotlightOnTaskbar => Spotlight && ShowSpotlight;
     public string SpotlightShortcut { get; set; } = "alt+space"; // alt+space | ctrl+space | off
+    public bool Sidebar { get; set; }
+    public bool SidebarOnLeft { get; set; }
+    public bool SidebarClipboard { get; set; } = true;
+    public bool SidebarRecent { get; set; } = true;
+    public bool SidebarShelf { get; set; } = true;
+    public string SidebarShortcut { get; set; } = "ctrl+alt+v"; // ctrl+alt+v | alt+v | off
     public bool ShowNowPlaying { get; set; } = true;
     public bool NowPlayingShowPaused { get; set; } = true;
     public string NowPlayingMotion { get; set; } = "normal"; // off | subtle | normal | vivid
@@ -127,7 +134,7 @@ internal sealed partial class BarSettings
     public static readonly string[] ControlActionIds = ["screenshot", "record", "calculator", "settings"];
     // The modules in rows (ControlRows.cs): "layout:id,id,…".
     public List<string> ControlRows { get; set; } = ["wide:stage"];
-    public int ControlButtonSize { get; set; } = 60; // a round button's diameter, DIP (56..70)
+    public int ControlButtonSize { get; set; } = 56; // a round button's diameter, DIP (56, 64 or 72)
     public string DockDisplayMode { get; set; } = "follow"; // primary | follow | fixed | all
     public double DockDisplayDelay { get; set; } = 450; // milliseconds at another display's bottom edge
     public string DockDisplay { get; set; } = "";
@@ -301,7 +308,9 @@ internal sealed partial class BarSettings
         ShowRunning == o.ShowRunning && Launchpad == o.Launchpad && ShowLaunchpad == o.ShowLaunchpad &&
         LaunchpadMaterial == o.LaunchpadMaterial && LaunchpadLayout == o.LaunchpadLayout &&
         LaunchpadShortcut == o.LaunchpadShortcut && LaunchpadHideLabels == o.LaunchpadHideLabels &&
-        Spotlight == o.Spotlight && ShowSpotlight == o.ShowSpotlight && SpotlightShortcut == o.SpotlightShortcut &&
+        Spotlight == o.Spotlight && ShowSpotlight == o.ShowSpotlight && SpotlightWsl == o.SpotlightWsl && SpotlightShortcut == o.SpotlightShortcut &&
+        Sidebar == o.Sidebar && SidebarOnLeft == o.SidebarOnLeft && SidebarClipboard == o.SidebarClipboard &&
+        SidebarRecent == o.SidebarRecent && SidebarShelf == o.SidebarShelf && SidebarShortcut == o.SidebarShortcut &&
         ShowNowPlaying == o.ShowNowPlaying &&
         NowPlayingShowPaused == o.NowPlayingShowPaused && NowPlayingMotion == o.NowPlayingMotion && NowPlayingRhythm == o.NowPlayingRhythm &&
         NowPlayingAppMode == o.NowPlayingAppMode && NowPlayingApps.SequenceEqual(o.NowPlayingApps, StringComparer.OrdinalIgnoreCase) &&

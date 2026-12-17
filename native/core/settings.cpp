@@ -317,7 +317,14 @@ void ReadExtrasSettingsJson(const json::JsonObject& o, Settings& s)
     flag(L"launchpadHideLabels", s.launchpadHideLabels);
     flag(L"spotlight", s.spotlight);
     flag(L"showSpotlight", s.showSpotlight);
+    flag(L"spotlightWsl", s.spotlightWsl);
     str(L"spotlightShortcut", s.spotlightShortcut);
+    flag(L"sidebar", s.sidebar);
+    flag(L"sidebarOnLeft", s.sidebarOnLeft);
+    flag(L"sidebarClipboard", s.sidebarClipboard);
+    flag(L"sidebarRecent", s.sidebarRecent);
+    flag(L"sidebarShelf", s.sidebarShelf);
+    str(L"sidebarShortcut", s.sidebarShortcut);
     flag(L"showNowPlaying", s.showNowPlaying);
     flag(L"nowPlayingShowPaused", s.nowPlayingShowPaused);
     str(L"nowPlayingMotion", s.nowPlayingMotion);
@@ -478,7 +485,14 @@ void WriteExtrasJson(const json::JsonObject& o, const Settings& s)
     flag(L"launchpadHideLabels", s.launchpadHideLabels);
     flag(L"spotlight", s.spotlight);
     flag(L"showSpotlight", s.showSpotlight);
+    flag(L"spotlightWsl", s.spotlightWsl);
     str(L"spotlightShortcut", s.spotlightShortcut);
+    flag(L"sidebar", s.sidebar);
+    flag(L"sidebarOnLeft", s.sidebarOnLeft);
+    flag(L"sidebarClipboard", s.sidebarClipboard);
+    flag(L"sidebarRecent", s.sidebarRecent);
+    flag(L"sidebarShelf", s.sidebarShelf);
+    str(L"sidebarShortcut", s.sidebarShortcut);
     flag(L"showNowPlaying", s.showNowPlaying);
     flag(L"nowPlayingShowPaused", s.nowPlayingShowPaused);
     str(L"nowPlayingMotion", s.nowPlayingMotion);
@@ -625,6 +639,8 @@ void NormalizeLaunchers(Settings& s)
         s.launchpadShortcut = L"alt+backquote";
     if (s.spotlightShortcut != L"ctrl+space" && s.spotlightShortcut != L"off")
         s.spotlightShortcut = L"alt+space";
+    if (s.sidebarShortcut != L"alt+v" && s.sidebarShortcut != L"off")
+        s.sidebarShortcut = L"ctrl+alt+v";
 }
 
 void NormalizeWidgetSettings(Settings& s)
@@ -723,7 +739,7 @@ void Settings::Clamp()
     NormalizeFolderStacks(folderStacks, 32, true);
     NormalizeFolderStacks(folderStackFiles, 32, false);
     NormalizeControlRows(controlRows);
-    controlButtonSize = std::clamp(controlButtonSize, 56, 70);
+    controlButtonSize = std::clamp(controlButtonSize, 56, 72);
     NormalizeMenuBar(menuBarStyle, menuBarItems, menuBarApps);
     if (pins && pins->size() > 64)
         pins->resize(64);
@@ -789,7 +805,7 @@ bool Settings::FromJson(const std::wstring& text, const Settings& base, Settings
     if (o.HasKey(L"controlButtonSize") && o.GetNamedValue(L"controlButtonSize").ValueType() == json::JsonValueType::Number) {
         const double raw = o.GetNamedNumber(L"controlButtonSize");
         if (raw == raw)
-            s.controlButtonSize = static_cast<int>(std::lround(std::clamp(raw, 56.0, 70.0)));
+            s.controlButtonSize = static_cast<int>(std::lround(std::clamp(raw, 56.0, 72.0)));
     }
     // The rows; before them, a list of modules two to a row (controlModules), read into rows.
     if (o.HasKey(L"controlRows")) {

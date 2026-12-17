@@ -11,7 +11,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wynter-yaxley/atrium-desktop/releases/latest"><b>下载</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="#功能"><b>功能</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="#开始使用"><b>开始使用</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README_EN.md"><b>English</b></a>
+  <a href="https://github.com/wynter-yaxley/atrium-desktop/releases/latest"><b>下载</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="#功能"><b>功能</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="#开始使用"><b>开始使用</b></a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README_EN.md"><b>English</b></a><br>
+  <a href="docs/DESIGN.md">设计规范</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/DESIGN_EN.md">Design Guidelines</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/CONTROLS.md">控件库</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/CONTROLS_EN.md">Control Library</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/ICONS.md">图标库</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="docs/ICONS_EN.md">Icon Library</a>
 </p>
 
 <p align="center">
@@ -109,6 +110,12 @@ Windows 的桌面是几代设计叠起来的：任务栏、托盘、开始菜单
 - **中文友好**：支持拼音全拼和首字母，`ysb` 就能找到“预算表”。
 - **精确查找**：支持 Everything 风格的写法：`ext:pdf` 按扩展名，`size:>10mb` 按大小，`dm:7d` 按修改时间，`folder:` / `file:` 只要文件夹或文件，`-词` 排除，`*` 通配，带 `\` 的词按路径匹配。
 - **安全**：服务以 `LocalSystem` 运行在 `%ProgramFiles%\Atrium\Indexer`，只通过本机命名管道 `\\.\pipe\AtriumIndexer` 应答，不接受远程连接；查询按提问的用户过滤，看不到其他用户个人文件夹里的东西；Atrium 连接时也会核实对方确实是系统服务。在设置中心关闭增强搜索或卸载 Atrium 时，服务一并移除。
+
+#### 搜索 WSL 文件
+
+聚焦搜索默认同时查找 Windows 文件和正在运行的 WSL 发行版中的用户主目录，不需要开启增强搜索。切换到「文件」范围时，输入框下方会显示「全部 · Windows · WSL」筛选标签，可直接切换文件来源；在任意范围只想搜 Linux 文件时，也可以输入 `wsl: 预算 ext:pdf` 按名称和类型搜索，或输入 `wsl: /home/alice/projects/` 按路径查找。只输入 `wsl:` 会列出可用的主目录。按回车打开，Ctrl + 回车在资源管理器中定位。关闭「设置 → 聚焦搜索 → 搜索 WSL 文件」后，Atrium 不再读取 WSL，`wsl:` 也不再返回结果。没有安装 WSL 时不显示这个开关。
+
+Atrium 按需读取当前用户的主目录，在内存中缓存文件名和元数据 30 秒，过期后下次查询时更新。需要发行版提供 GNU `find` 和 `realpath`。跳过已停止的发行版、Docker 和 Rancher 的内部发行版、隐藏目录、`node_modules`、`__pycache__`、符号链接和其他挂载的文件系统。搜索词不会传给 Linux，WSL 文件路径也不会交给系统索引服务。
 
 ### 开始菜单
 
@@ -260,7 +267,20 @@ Atrium 的发布包没有代码签名，每个新版本的文件在 Windows 那�
 ./tools/build.ps1          # 输出到 dist/Atrium，加 -Zip 同时打包
 ```
 
-核心是 C++20（Win32、Direct3D 11、DirectComposition），设置中心是 WinUI 3。设计规范见 [docs/DESIGN.md](docs/DESIGN.md)。
+核心是 C++20（Win32、Direct3D 11、DirectComposition），设置中心是 WinUI 3。
+
+## 设计
+
+所有界面共用一套设计语言，数值只有一个来源：
+
+- **设计规范**：[docs/DESIGN.md](docs/DESIGN.md)。网格、排版、色彩、材质、层级、形状、图标、动效、状态与各组件的规则。
+- **控件库**：[docs/CONTROLS.md](docs/CONTROLS.md)。每种控件的结构、尺寸与状态，原生界面与设置中心按同一份定义实现。
+- **图标库**：[docs/ICONS.md](docs/ICONS.md)。图标的画法、网格与关键线、描边、颜色、命名，以及“一个含义一个图标”的对照表；母版是 [assets/icons](assets/icons) 下 Atrium 自己维护的 SVG，不使用图标字体。
+- **设计 token**：[docs/design-tokens.json](docs/design-tokens.json)。原生与设置中心的常量都由它生成。
+
+设置中心的“设计语言”页可以直接查看与试用这些规则。
+
+<p align="center"><img src="docs/images/icons.svg" alt="Atrium 的图标" width="720"></p>
 
 ## 参与贡献
 

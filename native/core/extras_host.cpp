@@ -359,6 +359,7 @@ void ExtrasHost::ApplySpotlight(const Settings& s, float radius)
         KeyboardHook::Instance().Remove(std::exchange(spotlightHook_, 0));
     spotlightOn_ = s.spotlight;
     spotlight_.SetRadius(radius);
+    spotlight_.SetIncludeWsl(s.spotlightWsl);
     if (!spotlightOn_)
         spotlight_.Close();
 }

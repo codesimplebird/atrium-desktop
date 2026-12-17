@@ -69,6 +69,8 @@ add_library(atrium_core_lib STATIC
     shell/system_search.cpp
     shell/system_search_scope.cpp
     shell/file_search.cpp
+    shell/wsl_snapshot.cpp
+    shell/wsl_search.cpp
     shell/quick_answer.cpp
     shell/system_settings.cpp
     shell/system_settings_index.cpp
@@ -141,6 +143,7 @@ add_library(atrium_core_lib STATIC
     ui/folder_stack_popup.cpp
     ui/genie_minimize.cpp
     ui/glass_menu.cpp
+    ui/kit.cpp
     ui/menu_bar.cpp
     ui/menu_bar_paint.cpp
     ui/ime_bubble.cpp
@@ -154,6 +157,10 @@ add_library(atrium_core_lib STATIC
     ui/launchpad_drag.cpp
     ui/now_playing_card.cpp
     ui/spotlight.cpp
+    ui/spotlight_input.cpp
+    ui/spotlight_layout.cpp
+    ui/spotlight_paint.cpp
+    ui/spotlight_results.cpp
     ui/stage_host.cpp
     ui/stage_manager.cpp
     ui/stage_layout.cpp
@@ -175,12 +182,15 @@ add_library(atrium_core_lib STATIC
     ui/widget_weather_face.cpp
     ui/widget_extra_faces.cpp
     shell/notification_listener.cpp
+    shell/toast_activation.cpp
     shell/usb_volume.cpp
     render/bar_painter.cpp
     render/bar_extras_painter.cpp
     render/battery_glyph.cpp
+    render/paint.cpp
     render/ime_glyph.cpp
     render/hover_wave.cpp
+    render/icon.cpp
     render/capture.cpp
     render/window_capture.cpp
     render/desktop_backdrop.cpp

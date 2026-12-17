@@ -118,6 +118,7 @@ public:
         unsigned shrinkGen = 0;
         WindowSnapshotKey key{};
         uint64_t requestId = 0;
+        RECT frame{}; // extended frame when capture began, before any concurrent resize
     };
     std::vector<Result> Take();
 
