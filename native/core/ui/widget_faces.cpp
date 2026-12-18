@@ -498,7 +498,7 @@ Icon BluetoothIcon(BluetoothKind k)
     case BluetoothKind::Gamepad: return Icon::DeviceGamepad2;
     case BluetoothKind::Keyboard: return Icon::Keyboard;
     case BluetoothKind::Mouse: return Icon::Mouse;
-    case BluetoothKind::Pen: return Icon::Pencil;
+    case BluetoothKind::Pen: return Icon::Ballpen;
     case BluetoothKind::Phone: return Icon::DeviceMobile;
     default: return Icon::Bluetooth;
     }
@@ -654,7 +654,7 @@ void PaintNetworkFace(Canvas& c, WidgetSize size, const WidgetWorld& w, const Pa
     c.Text(Tr(L"Network"), D2D1::RectF(pad + 1, pad - 2, fw - pad - 40, pad + 16), compact ? design::kTypeFootnote : design::kTypeBody, p.sub,
            DWRITE_FONT_WEIGHT_SEMI_BOLD);
     if (!n || !n->Linked()) {
-        kit::EmptyState(c, WidgetTheme(p), D2D1::RectF(0, 20, fw, fh), {Icon::World, Tr(L"No network available")});
+        kit::EmptyState(c, WidgetTheme(p), D2D1::RectF(0, 20, fw, fh), {Icon::WorldOff, Tr(L"No network available")});
         return;
     }
     if (!compact) {

@@ -748,7 +748,7 @@ bool WeatherFromJsonString(const std::wstring& text, Weather& out)
 std::wstring WeatherCondition(int code)
 {
     switch (code) {
-    case 0: return Tr(L"Clear");
+    case 0: return Tr(L"Clear", L"weather");
     case 1: return Tr(L"Mostly clear");
     case 2: return Tr(L"Partly cloudy");
     case 3: return Tr(L"Overcast");

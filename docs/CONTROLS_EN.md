@@ -76,6 +76,7 @@ Circle with a centred icon. Close, clear, page navigation, expand and media cont
 | Tinted | Card plate | Buttons that must remain visible (notification card close) |
 | Raised | White disc (97%) with a soft shadow shifted 1 down, dark icon | Over images or window previews (Stage Manager close); hover 93%, press 84% |
 | OnAccent | White 18%, hover 32%, white icon | Placed over an accent fill (buttons inside a selected row) |
+| Destructive | Red fill, 8% lighter on hover, white text | The irreversible action of an in-place confirmation ("Confirm clear", see DESIGN §9) |
 
 Close buttons never use red.
 

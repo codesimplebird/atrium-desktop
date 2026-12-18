@@ -62,6 +62,10 @@ internal sealed partial class BarSettings
             ["sidebarRecent"] = SidebarRecent,
             ["sidebarShelf"] = SidebarShelf,
             ["sidebarShortcut"] = SidebarShortcut,
+            ["sidebarClipboardSource"] = SidebarClipboardSource,
+            ["sidebarClipboardLimit"] = SidebarClipboardLimit,
+            ["sidebarClipboardPaused"] = SidebarClipboardPaused,
+            ["sidebarRecentLimit"] = SidebarRecentLimit,
             ["showNowPlaying"] = ShowNowPlaying,
             ["nowPlayingShowPaused"] = NowPlayingShowPaused,
             ["nowPlayingMotion"] = NowPlayingMotion,
@@ -518,6 +522,10 @@ internal sealed partial class BarSettings
         s.SidebarRecent = Flag("sidebarRecent", f.SidebarRecent);
         s.SidebarShelf = Flag("sidebarShelf", f.SidebarShelf);
         s.SidebarShortcut = Str("sidebarShortcut", f.SidebarShortcut) switch { "alt+v" => "alt+v", "off" => "off", _ => "ctrl+alt+v" };
+        s.SidebarClipboardSource = Str("sidebarClipboardSource", f.SidebarClipboardSource) == "atrium" ? "atrium" : "system";
+        s.SidebarClipboardLimit = Str("sidebarClipboardLimit", f.SidebarClipboardLimit) switch { "100" => "100", "500" => "500", "1000" => "1000", _ => "200" };
+        s.SidebarClipboardPaused = Flag("sidebarClipboardPaused", f.SidebarClipboardPaused);
+        s.SidebarRecentLimit = Str("sidebarRecentLimit", f.SidebarRecentLimit) switch { "50" => "50", "200" => "200", _ => "100" };
         s.ShowNowPlaying = Flag("showNowPlaying", f.ShowNowPlaying);
         s.NowPlayingShowPaused = Flag("nowPlayingShowPaused", f.NowPlayingShowPaused);
         string motion = Str("nowPlayingMotion", f.NowPlayingMotion);

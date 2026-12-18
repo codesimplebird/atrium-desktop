@@ -325,6 +325,10 @@ void ReadExtrasSettingsJson(const json::JsonObject& o, Settings& s)
     flag(L"sidebarRecent", s.sidebarRecent);
     flag(L"sidebarShelf", s.sidebarShelf);
     str(L"sidebarShortcut", s.sidebarShortcut);
+    str(L"sidebarClipboardSource", s.sidebarClipboardSource);
+    str(L"sidebarClipboardLimit", s.sidebarClipboardLimit);
+    flag(L"sidebarClipboardPaused", s.sidebarClipboardPaused);
+    str(L"sidebarRecentLimit", s.sidebarRecentLimit);
     flag(L"showNowPlaying", s.showNowPlaying);
     flag(L"nowPlayingShowPaused", s.nowPlayingShowPaused);
     str(L"nowPlayingMotion", s.nowPlayingMotion);
@@ -493,6 +497,10 @@ void WriteExtrasJson(const json::JsonObject& o, const Settings& s)
     flag(L"sidebarRecent", s.sidebarRecent);
     flag(L"sidebarShelf", s.sidebarShelf);
     str(L"sidebarShortcut", s.sidebarShortcut);
+    str(L"sidebarClipboardSource", s.sidebarClipboardSource);
+    str(L"sidebarClipboardLimit", s.sidebarClipboardLimit);
+    flag(L"sidebarClipboardPaused", s.sidebarClipboardPaused);
+    str(L"sidebarRecentLimit", s.sidebarRecentLimit);
     flag(L"showNowPlaying", s.showNowPlaying);
     flag(L"nowPlayingShowPaused", s.nowPlayingShowPaused);
     str(L"nowPlayingMotion", s.nowPlayingMotion);
@@ -641,6 +649,12 @@ void NormalizeLaunchers(Settings& s)
         s.spotlightShortcut = L"alt+space";
     if (s.sidebarShortcut != L"alt+v" && s.sidebarShortcut != L"off")
         s.sidebarShortcut = L"ctrl+alt+v";
+    if (s.sidebarClipboardSource != L"atrium")
+        s.sidebarClipboardSource = L"system";
+    if (s.sidebarClipboardLimit != L"100" && s.sidebarClipboardLimit != L"500" && s.sidebarClipboardLimit != L"1000")
+        s.sidebarClipboardLimit = L"200";
+    if (s.sidebarRecentLimit != L"50" && s.sidebarRecentLimit != L"200")
+        s.sidebarRecentLimit = L"100";
 }
 
 void NormalizeWidgetSettings(Settings& s)

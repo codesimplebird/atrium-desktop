@@ -505,7 +505,7 @@ void ControlCenter::PaintWifi(Canvas& c, const Theme& t, D2D1_RECT_F card)
             kit::Activity(c, t, centre, design::kControlActivitySmall, pageMs_);
         } else {
             const kit::State rs = states_.Of(c, L"rescan", hover_ == L"rescan", pressed_ == L"rescan");
-            kit::IconButton(c, t, centre, d, Icon::RotateClockwise, kit::Style::Plain, rs);
+            kit::IconButton(c, t, centre, d, Icon::Refresh, kit::Style::Plain, rs);
             hits_.push_back({D2D1::RectF(rescan.left - 4, rescan.top - 4, rescan.right + 4, rescan.bottom + 4), L"rescan"});
         }
     }
@@ -535,7 +535,7 @@ void ControlCenter::PaintBluetoothRow(Canvas& c, const Theme& t, const Bluetooth
     const std::wstring id = L"bt:" + std::to_wstring(i);
     static constexpr std::pair<BluetoothKind, Icon> kIcons[] = {
         {BluetoothKind::Headset, Icon::Headphones},     {BluetoothKind::Keyboard, Icon::Keyboard},  {BluetoothKind::Mouse, Icon::Mouse},
-        {BluetoothKind::Gamepad, Icon::DeviceGamepad2}, {BluetoothKind::Phone, Icon::DeviceMobile}, {BluetoothKind::Pen, Icon::Pencil},
+        {BluetoothKind::Gamepad, Icon::DeviceGamepad2}, {BluetoothKind::Phone, Icon::DeviceMobile}, {BluetoothKind::Pen, Icon::Ballpen},
     };
     const auto* icon = std::ranges::find_if(kIcons, [&](const auto& g) { return g.first == d.kind; });
     kit::State s = states_.Of(c, id, hover_ == id, pressed_ == id);
@@ -708,7 +708,7 @@ void ControlCenter::PaintDisplays(Canvas& c, const Theme& t, D2D1_RECT_F card)
         kit::Activity(c, t, centre, design::kControlActivitySmall, pageMs_);
     } else {
         const kit::State rs = states_.Of(c, L"disprefresh", hover_ == L"disprefresh", pressed_ == L"disprefresh");
-        kit::IconButton(c, t, centre, d, Icon::RotateClockwise, kit::Style::Plain, rs);
+        kit::IconButton(c, t, centre, d, Icon::Refresh, kit::Style::Plain, rs);
         hits_.push_back({D2D1::RectF(rescan.left - 4, rescan.top - 4, rescan.right + 4, rescan.bottom + 4), L"disprefresh"});
     }
 
@@ -851,7 +851,7 @@ void ControlCenter::PaintCast(Canvas& c, const Theme& t, D2D1_RECT_F card)
         kit::Activity(c, t, centre, design::kControlActivitySmall, pageMs_);
     } else {
         const kit::State rs = states_.Of(c, L"castscan", hover_ == L"castscan", pressed_ == L"castscan");
-        kit::IconButton(c, t, centre, d, Icon::RotateClockwise, kit::Style::Plain, rs);
+        kit::IconButton(c, t, centre, d, Icon::Refresh, kit::Style::Plain, rs);
         hits_.push_back({D2D1::RectF(rescan.left - 4, rescan.top - 4, rescan.right + 4, rescan.bottom + 4), L"castscan"});
     }
 

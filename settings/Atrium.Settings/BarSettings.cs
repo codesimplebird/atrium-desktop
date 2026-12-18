@@ -93,6 +93,10 @@ internal sealed partial class BarSettings
     public bool SidebarRecent { get; set; } = true;
     public bool SidebarShelf { get; set; } = true;
     public string SidebarShortcut { get; set; } = "ctrl+alt+v"; // ctrl+alt+v | alt+v | off
+    public string SidebarClipboardSource { get; set; } = "system"; // system | atrium
+    public string SidebarClipboardLimit { get; set; } = "200"; // 100 | 200 | 500 | 1000
+    public bool SidebarClipboardPaused { get; set; }
+    public string SidebarRecentLimit { get; set; } = "100"; // 50 | 100 | 200
     public bool ShowNowPlaying { get; set; } = true;
     public bool NowPlayingShowPaused { get; set; } = true;
     public string NowPlayingMotion { get; set; } = "normal"; // off | subtle | normal | vivid
@@ -311,6 +315,8 @@ internal sealed partial class BarSettings
         Spotlight == o.Spotlight && ShowSpotlight == o.ShowSpotlight && SpotlightWsl == o.SpotlightWsl && SpotlightShortcut == o.SpotlightShortcut &&
         Sidebar == o.Sidebar && SidebarOnLeft == o.SidebarOnLeft && SidebarClipboard == o.SidebarClipboard &&
         SidebarRecent == o.SidebarRecent && SidebarShelf == o.SidebarShelf && SidebarShortcut == o.SidebarShortcut &&
+        SidebarClipboardSource == o.SidebarClipboardSource && SidebarClipboardLimit == o.SidebarClipboardLimit &&
+        SidebarClipboardPaused == o.SidebarClipboardPaused && SidebarRecentLimit == o.SidebarRecentLimit &&
         ShowNowPlaying == o.ShowNowPlaying &&
         NowPlayingShowPaused == o.NowPlayingShowPaused && NowPlayingMotion == o.NowPlayingMotion && NowPlayingRhythm == o.NowPlayingRhythm &&
         NowPlayingAppMode == o.NowPlayingAppMode && NowPlayingApps.SequenceEqual(o.NowPlayingApps, StringComparer.OrdinalIgnoreCase) &&

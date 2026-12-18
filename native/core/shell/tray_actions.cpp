@@ -864,8 +864,8 @@ template<class AcquireFn, class InvokeFn, class ObserveFn>
 void TryOverflowClickRetry(IUIAutomation* uia, HANDLE stopEvent, tray::Action action, tray_detail::Found*& target, tray::ShellSession& session,
                            tray::DispatchResult& result, AcquireFn&& acquire, InvokeFn&& invoke, ObserveFn&& observe)
 {
-    if (action == tray::Action::Right || result.outcome != tray::Outcome::Unavailable || (target && (target->promoted || target->toolbar)) ||
-        session != tray_detail::ReadShellSession())
+    if (action == tray::Action::Right || result.outcome != tray::Outcome::Unavailable ||
+        (target && ((target->promoted && target->element) || target->toolbar)) || session != tray_detail::ReadShellSession())
         return;
     HWND beforeOverflow = tray_detail::OverflowWindow();
     const bool wasOverflowVisible = beforeOverflow && IsWindowVisible(beforeOverflow);

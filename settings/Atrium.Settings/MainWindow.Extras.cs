@@ -31,6 +31,10 @@ public sealed partial class MainWindow
     private Button? _spEnhancedUpdate;
     private bool _spEnhancedBusy;
     private SegmentTrack? _lpLayout, _lpMaterial, _lpShortcut, _npMotion, _npRhythm, _stLayout, _stMax, _spShortcut, _sbSideTrack, _sbShortcut;
+    private SegmentTrack? _sbClipSource, _sbClipLimit, _sbRecentLimit;
+    private ToggleTile? _sbClipPaused;
+    private TextBlock? _sbClipNote;
+    private StackPanel? _sbClipLimitRow;
     private StackItemsGroup? _stFoldersGroup, _stFilesGroup;
     private readonly ObservableCollection<StackItemVm> _stFolderVms = [];
     private readonly ObservableCollection<StackItemVm> _stFileVms = [];
@@ -133,7 +137,7 @@ public sealed partial class MainWindow
                 CurrentSettings.SidebarOnLeft = tag == "left";
                 UpdateSidebarControls();
             });
-        _sbClipboardSwitch = Toggle("Clipboard", "Clipboard", "Reads Windows clipboard history.",
+        _sbClipboardSwitch = Toggle("Clipboard", "Clipboard", "Shows what you copied recently.",
             (s, on) => { s.SidebarClipboard = on; UpdateSidebarControls(); });
         _sbRecentSwitch = Toggle("Recent files", "Recent files", "Shows files you opened recently in Windows.",
             (s, on) => { s.SidebarRecent = on; UpdateSidebarControls(); });
@@ -153,8 +157,37 @@ public sealed partial class MainWindow
             },
         };
         panel.Children.Add(sections);
+        _sbClipSource = Segments("sidebarclipsource", [("System clipboard", "system"), ("Atrium clipboard", "atrium")],
+            tag => { CurrentSettings.SidebarClipboardSource = tag; UpdateSidebarControls(); });
+        _sbClipNote = Text("", "RowNoteStyle");
+        _sbClipLimit = Segments("sidebarcliplimit", [("100", "100"), ("200", "200"), ("500", "500"), ("1000", "1000")],
+            tag => CurrentSettings.SidebarClipboardLimit = tag);
+        _sbClipLimitRow = Row("History limit", _sbClipLimit);
+        _sbClipPaused = Toggle("Pause recording", "Pause recording", "Nothing you copy is saved while paused.",
+            (s, on) => s.SidebarClipboardPaused = on);
+        _sbRecentLimit = Segments("sidebarrecentlimit", [("50", "50"), ("100", "100"), ("200", "200")],
+            tag => CurrentSettings.SidebarRecentLimit = tag);
+        panel.Children.Add(new StackPanel
+        {
+            Children =
+            {
+                new TextBlock { Text = Loc.T("Clipboard source"), Style = (Style)Application.Current.Resources["SectionStyle"] },
+                Row("Source", _sbClipSource),
+                _sbClipNote,
+                _sbClipLimitRow,
+                _sbClipPaused,
+            },
+        });
+        panel.Children.Add(Row("Recent files limit", _sbRecentLimit));
         panel.Children.Add(Row("Keyboard shortcut", _sbShortcut));
         return panel;
+    }
+
+    // The Atrium clipboard's storage, as the sidebar keeps it (%LOCALAPPDATA%\Atrium\clipboard).
+    private static long ClipboardStoreBytes()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Atrium", "clipboard");
+        return Directory.Exists(dir) ? new DirectoryInfo(dir).EnumerateFiles().Sum(f => f.Length) : 0;
     }
 
     private void UpdateSidebarControls()
@@ -179,7 +212,21 @@ public sealed partial class MainWindow
         _sbClipboardSwitch?.IsEnabled = !s.SidebarClipboard || enabled > 1;
         _sbRecentSwitch?.IsEnabled = !s.SidebarRecent || enabled > 1;
         _sbShelfSwitch?.IsEnabled = !s.SidebarShelf || enabled > 1;
+        bool atrium = s.SidebarClipboardSource == "atrium";
+        _sbClipNote?.Text = atrium
+            ? Loc.T("Kept on this PC with a limit you choose; text, images and files; not synced with Win+V.") + " " +
+              string.Format(Loc.T("Space used: {0}"), FormatBytes(ClipboardStoreBytes()))
+            : Loc.T("Synced with Win+V. Up to 25 items; text and images up to 4 MB; no files.");
+        _sbClipLimitRow?.Visibility = atrium ? Visibility.Visible : Visibility.Collapsed;
+        _sbClipPaused?.Visibility = atrium ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    private static string FormatBytes(long bytes) => bytes switch
+    {
+        < 1024 * 1024 => $"{bytes / 1024.0:0.0} KB",
+        < 1024L * 1024 * 1024 => $"{bytes / (1024.0 * 1024):0.0} MB",
+        _ => $"{bytes / (1024.0 * 1024 * 1024):0.0} GB",
+    };
 
     private IconView? _spEnhancedIcon;
     private Grid? _spEnhancedHint;
@@ -477,6 +524,10 @@ public sealed partial class MainWindow
         _sbRecentSwitch?.IsOn = s.SidebarRecent;
         _sbShelfSwitch?.IsOn = s.SidebarShelf;
         Check(_sbShortcut, s.SidebarShortcut is "alt+v" or "off" ? s.SidebarShortcut : "ctrl+alt+v");
+        Check(_sbClipSource, s.SidebarClipboardSource == "atrium" ? "atrium" : "system");
+        Check(_sbClipLimit, s.SidebarClipboardLimit);
+        _sbClipPaused?.IsOn = s.SidebarClipboardPaused;
+        Check(_sbRecentLimit, s.SidebarRecentLimit);
         UpdateSidebarControls();
         _lpSwitch?.IsOn = s.Launchpad;
         _launchpadSwitch?.IsOn = s.ShowLaunchpad;

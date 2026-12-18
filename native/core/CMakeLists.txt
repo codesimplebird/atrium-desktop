@@ -66,6 +66,15 @@ add_library(atrium_core_lib STATIC
     shell/task_model_windows.cpp
     shell/app_processes.cpp
     shell/app_catalog.cpp
+    shell/clipboard_atrium.cpp
+    shell/clipboard_codec.cpp
+    shell/clipboard_history.cpp
+    shell/clipboard_store.cpp
+    shell/drag_out.cpp
+    shell/drop_target.cpp
+    shell/file_sizes.cpp
+    shell/recent_files.cpp
+    shell/shelf_store.cpp
     shell/system_search.cpp
     shell/system_search_scope.cpp
     shell/file_search.cpp
@@ -156,17 +165,25 @@ add_library(atrium_core_lib STATIC
     ui/launchpad_input.cpp
     ui/launchpad_drag.cpp
     ui/now_playing_card.cpp
+    ui/sidebar.cpp
+    ui/sidebar_input.cpp
+    ui/sidebar_items.cpp
+    ui/sidebar_model.cpp
+    ui/sidebar_paint.cpp
     ui/spotlight.cpp
     ui/spotlight_input.cpp
     ui/spotlight_layout.cpp
     ui/spotlight_paint.cpp
     ui/spotlight_results.cpp
+    ui/text_field.cpp
+    ui/text_selection.cpp
     ui/stage_host.cpp
     ui/stage_manager.cpp
     ui/stage_layout.cpp
     ui/stage_paint.cpp
     ui/stage_fade.cpp
     ui/stage_min_intercept.cpp
+    ui/stage_rules.cpp
     ui/stage_windows.cpp
     ui/window_snapshot.cpp
     shell/weather.cpp

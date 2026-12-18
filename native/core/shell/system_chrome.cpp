@@ -795,7 +795,7 @@ void CALLBACK SystemChrome::OnShow(HWINEVENTHOOK, DWORD event, HWND w, LONG obj,
         return;
     if (g_chrome) {
         const ULONGLONG now = GetTickCount64();
-        if (g_chrome->enforcePolicy_.InSettlePeriod(now, reinterpret_cast<uintptr_t>(ShellTaskbar())))
+        if (g_taskbarVisibility.clear && g_chrome->enforcePolicy_.InSettlePeriod(now, reinterpret_cast<uintptr_t>(ShellTaskbar())))
             return;
         if (g_chrome->reshowGuard_.ShouldBackOff(now))
             return;
@@ -813,8 +813,11 @@ void CALLBACK SystemChrome::OnShow(HWINEVENTHOOK, DWORD event, HWND w, LONG obj,
     }
     if (event != EVENT_OBJECT_SHOW)
         return;
-    HideTaskbars();
-    Log(L"chrome: Explorer showed its taskbar; hidden again");
+    // Explorer may show its bar again while it is still starting. Only post
+    // a hide for that window here. Enforce handles work-area changes after
+    // settling, without waiting on Explorer inside its show notification.
+    if (g_taskbarVisibility.ShouldHide() && IsWindowVisible(w))
+        ShowWindowAsync(w, SW_HIDE);
 }
 
 void SystemChrome::ScheduleRefit()

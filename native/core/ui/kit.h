@@ -63,6 +63,7 @@ enum class Style {
     Accent, // the accent, its content white
     Raised,   // a white disc over a picture, its content dark
     OnAccent, // over an accent fill (a picked row): white 18%, 32% hovered, its content white
+    Destructive, // red, its content white: an in-place confirmation of what cannot be undone (DESIGN §9)
 };
 
 // Secondary text over the accent or a function colour: white 80%.
@@ -96,6 +97,8 @@ struct FieldText {
     bool reveal = false;                   // password: plain text shown
     const TextSelection* selection = nullptr;
     float scroll = 0;
+    std::optional<Icon> icon;        // overrides the leading icon when set
+    std::optional<bool> clearButton; // overrides whether the clear button shows when non-empty
 };
 struct FieldParts {
     float origin = 0, scroll = 0;

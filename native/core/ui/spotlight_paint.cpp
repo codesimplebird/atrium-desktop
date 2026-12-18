@@ -86,19 +86,7 @@ void Spotlight::Paint(Canvas& c)
 void Spotlight::PaintField(Canvas& c, const Theme& t)
 {
     PaintScopes(c, t);
-    const UINT blink = GetCaretBlinkTime();
-    const bool caretOn = blink == INFINITE || (ULONGLONG(c.now) / std::max(1u, blink)) % 2 == 0;
-    const Scope scope = results_.GetScope();
-    const std::wstring placeholder = Tr(scope == Scope::All ? L"Spotlight Search" : kScopeHints[size_t(scope) - 1]);
-    const kit::State clear = states_.Of(c, L"clear", clearHover_);
-    kit::FieldText field{query_, composition_, placeholder, true, caretOn};
-    field.selection = &selection_;
-    field.scroll = textScroll_;
-    const auto parts = kit::Field(c, t, D2D1::RectF(0, 0, ScopeButton(0).left, spotlight::kFieldH), field, true, {}, clear);
-    textScroll_ = parts.scroll;
-    textOrigin_ = parts.origin;
-    caretX_ = parts.caretX;
-    clearRect_ = parts.clear;
+    field_.Paint(c, t, D2D1::RectF(0, 0, ScopeButton(0).left, spotlight::kFieldH));
 }
 
 void Spotlight::PaintHeaderRow(Canvas& c, const Theme& t, size_t index, const Row& row, float y, float plateR)

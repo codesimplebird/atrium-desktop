@@ -23,7 +23,7 @@ D2D1_COLOR_F Ink(const Theme& t, Style style, const State& s, D2D1_COLOR_F norma
 {
     if (s.disabled)
         return t.faint;
-    if (style == Style::Accent || style == Style::OnAccent || s.selected)
+    if (style == Style::Accent || style == Style::OnAccent || style == Style::Destructive || s.selected)
         return t.accentText;
     return style == Style::Raised ? kRaisedInk : normal;
 }
@@ -38,6 +38,7 @@ D2D1_COLOR_F Face(const Theme& t, Style style, const State& s)
     switch (style) {
     case Style::Tinted: return Mix(Mix(t.card, t.cardHot, s.hover), t.press, s.press);
     case Style::OnAccent: return Alpha(t.accentText, 0.18f + 0.14f * s.hover + 0.14f * s.press);
+    case Style::Destructive: return Mix(Mix(Red(t), D2D1::ColorF(1, 1, 1, 1), 0.08f * s.hover), D2D1::ColorF(0, 0, 0, 1), 0.15f * s.press);
     case Style::Raised: {
         const float k = 1 - (1 - kRaisedHover) * s.hover - (kRaisedHover - kRaisedPress) * s.press;
         return D2D1::ColorF(k, k, k, kRaisedFace.a);
@@ -108,7 +109,7 @@ void Button(Canvas& c, const Theme& t, D2D1_RECT_F r, const std::wstring& label,
     const bool compact = h < (design::kControlButtonHeight + design::kControlButtonHeightSmall) / 2;
     const float size = compact ? design::kTypeFootnote : design::kTypeBody;
     c.Fill(r, radius, Face(t, style, s));
-    const NoHalo plain(c, style == Style::Accent || style == Style::Raised || s.selected);
+    const NoHalo plain(c, style == Style::Accent || style == Style::Raised || style == Style::Destructive || s.selected);
     const D2D1_COLOR_F ink = Ink(t, style, s, t.text);
     const float textW = c.TextWidth(label, size);
     const float iconW = icon ? design::kIconSmBox + (label.empty() ? 0 : design::kControlButtonIconGap) : 0;
@@ -211,9 +212,14 @@ void PaintEditableText(Canvas& c, const Theme& t, const FieldText& f, D2D1_RECT_
     const float available = std::max(0.f, text.right - text.left);
     auto bounds = D2D1::RectF(0, text.top, width + 4, text.bottom);
     const float x = caret == shown.size() ? width : c.Caret(shown, bounds, size, DWRITE_FONT_WEIGHT_NORMAL, caret).left;
-    parts.scroll = std::clamp(f.scroll, 0.f, std::max(0.f, width - available));
-    parts.scroll = std::clamp(parts.scroll, x - available, x);
-    parts.origin = text.left - parts.scroll;
+    if (f.centred && width <= available) {
+        parts.scroll = 0;
+        parts.origin = text.left + (available - width) / 2;
+    } else {
+        parts.scroll = std::clamp(f.scroll, 0.f, std::max(0.f, width - available));
+        parts.scroll = std::clamp(parts.scroll, x - available, x);
+        parts.origin = text.left - parts.scroll;
+    }
     parts.caretX = parts.origin + x;
     bounds.left += parts.origin;
     bounds.right += parts.origin;
@@ -246,6 +252,7 @@ void PaintFieldText(Canvas& c, const Theme& t, const FieldText& f, D2D1_RECT_F t
     const int align = f.centred ? 1 : 0;
     if (!hasText) {
         c.Text(f.placeholder, text, size, t.faint, DWRITE_FONT_WEIGHT_NORMAL, align);
+        parts.origin = start;
         parts.caretX = start;
     } else if (!f.centred && tw > maxW) {
         // Longer than the field: keep its end in view.
@@ -253,9 +260,11 @@ void PaintFieldText(Canvas& c, const Theme& t, const FieldText& f, D2D1_RECT_F t
         c.Clip(text);
         c.Text(shown, D2D1::RectF(x0, text.top, x0 + tw + 4, text.bottom), size, t.text, DWRITE_FONT_WEIGHT_NORMAL, 0);
         c.Unclip();
+        parts.origin = x0;
         parts.caretX = text.right;
     } else {
         c.Text(shown, text, size, t.text, DWRITE_FONT_WEIGHT_NORMAL, align);
+        parts.origin = start;
         parts.caretX = start + std::min(tw, maxW);
         if (!f.password && !f.composition.empty()) {
             const float x0 = start + std::min(c.TextWidth(f.text, size), maxW), y = mid + line * 0.45f;
@@ -274,8 +283,10 @@ FieldParts Field(Canvas& c, const Theme& t, D2D1_RECT_F r, const FieldText& f, b
         c.Stroke(r, h / 2, f.focused ? t.accent : t.border, f.focused ? design::kControlFieldFocusStroke : 1.f);
     }
     const float box = large ? design::kIconMdBox : design::kIconSmBox, inset = large ? design::kControlFieldIconInsetLarge : design::kControlFieldIconInset;
-    if (f.search)
-        c.Icon(Icon::Search, D2D1::RectF(r.left + inset, r.top, r.left + inset + box, r.bottom), large ? kIconMd : kIconSm, t.subtext);
+    const std::optional<Icon> leadIcon = f.icon ? f.icon : (f.search ? std::optional<Icon>(Icon::Search) : std::nullopt);
+    const bool hasClearButton = f.clearButton.value_or(f.search);
+    if (leadIcon)
+        c.Icon(*leadIcon, D2D1::RectF(r.left + inset, r.top, r.left + inset + box, r.bottom), large ? kIconMd : kIconSm, t.subtext);
     FieldParts parts;
     const float trailR = design::kControlIconButtonSmall / 2;
     float right = r.right - design::kSpaceS;
@@ -284,14 +295,14 @@ FieldParts Field(Canvas& c, const Theme& t, D2D1_RECT_F r, const FieldText& f, b
         IconButton(c, t, o, design::kControlIconButtonSmall, f.reveal ? Icon::EyeOff : Icon::Eye, Style::Plain, trail);
         parts.reveal = D2D1::RectF(o.x - trailR, o.y - trailR, o.x + trailR, o.y + trailR);
         right -= design::kControlIconButtonSmall + design::kSpaceXs;
-    } else if (f.search && !f.text.empty()) {
+    } else if (hasClearButton && !f.text.empty()) {
         const D2D1_POINT_2F o = D2D1::Point2F(right - trailR, mid);
         IconButton(c, t, o, design::kControlIconButtonSmall, Icon::X, Style::Plain, trail);
         parts.clear = D2D1::RectF(o.x - trailR, o.y - trailR, o.x + trailR, o.y + trailR);
         right -= design::kControlIconButtonSmall + design::kSpaceXs;
     }
-    const float left = f.search ? r.left + inset + box + (large ? design::kControlFieldTextGapLarge : design::kControlFieldTextGap) : r.left + inset;
-    const D2D1_RECT_F text = D2D1::RectF(left, r.top, f.search || f.password ? right : r.right - inset, r.bottom);
+    const float left = leadIcon ? r.left + inset + box + (large ? design::kControlFieldTextGapLarge : design::kControlFieldTextGap) : r.left + inset;
+    const D2D1_RECT_F text = D2D1::RectF(left, r.top, hasClearButton || f.password ? right : r.right - inset, r.bottom);
     PaintFieldText(c, t, f, text, size, line, parts);
     if (f.focused && f.caretOn)
         c.Fill(D2D1::RectF(parts.caretX, mid - line / 2, parts.caretX + design::kControlFieldCaret, mid + line / 2), design::kControlFieldCaret / 2, t.accent);

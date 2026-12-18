@@ -209,6 +209,23 @@ TEST(MenuBarInteractionTest, TemplatePreservesSilhouettesAndTrimsPadding)
     EXPECT_EQ(diagonal.Bytes()[7], 0);
 }
 
+TEST(MenuBarInteractionTest, DisabledAppBarCannotInterceptClicksAfterShellReshow)
+{
+    MenuBar bar(GetModuleHandleW(nullptr), L"disconnected-test-display", false);
+    MenuBarTestAccess::ConfigureHiddenLayout(bar, {L"clock"});
+    const HWND hwnd = MenuBarTestAccess::Hwnd(bar);
+    ASSERT_NE(hwnd, nullptr);
+    bar.Apply(false, MenuBarStyle::Light, {L"clock"}, {}, false);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    const HRGN region = CreateRectRgn(0, 0, 0, 0);
+    ASSERT_NE(region, nullptr);
+    EXPECT_EQ(GetWindowRgn(hwnd, region), NULLREGION);
+    ShowWindow(hwnd, SW_HIDE);
+    bar.Apply(true, MenuBarStyle::Light, {L"clock"}, {}, false);
+    EXPECT_NE(GetWindowRgn(hwnd, region), NULLREGION);
+    DeleteObject(region);
+}
+
 TEST(MenuBarInteractionTest, LeftClickSurvivesReleaseCaptureSynchronously)
 {
     MenuBar bar(GetModuleHandleW(nullptr));

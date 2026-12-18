@@ -167,6 +167,7 @@ void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>
     }
     on_ = on;
     if (on) {
+        surface_.SetRegion({});
         // A full-screen app coming to the front: the bar steps aside (UpdateShown).
         SyncForegroundHooks();
         clock_ = Clock();
@@ -197,6 +198,9 @@ void MenuBar::Apply(bool on, MenuBarStyle style, const std::vector<std::wstring>
     tracking_ = false;
     raises_.clear();
     UpdateSources();
+    // The AppBar HWND survives removal. Even if Explorer shows it again
+    // during a work-area change, it must not cover the top of other apps.
+    surface_.SetRegionNone();
     UpdateAppBar(false);
     surface_.Hide(false);
     shown_ = false;

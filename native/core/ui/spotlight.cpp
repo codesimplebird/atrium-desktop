@@ -6,6 +6,7 @@
 #include "localization.h"
 #include "log.h"
 #include "shell/keyboard_hook.h"
+#include "shell/recent_files.h"
 #include "shell/shell_icon.h"
 #include "shell/shell_launch.h"
 #include "shell/shell_taskbar.h"
@@ -94,12 +95,16 @@ void Reveal(const std::wstring& path)
 
 } // namespace
 
-Spotlight::Spotlight(HINSTANCE instance, AppCatalog& catalog) : surface_(instance, L"Atrium Spotlight", true), catalog_(catalog)
+Spotlight::Spotlight(HINSTANCE instance, AppCatalog& catalog)
+    : surface_(instance, L"Atrium Spotlight", true),
+      catalog_(catalog),
+      field_(surface_, kCaretTimer, {{}, Icon::Search, true, false, true, kMaxQuery})
 {
     surface_.SetMaterial(MaterialSurface::Spotlight);
     surface_.paint = [this](Canvas& c) { Paint(c); };
     surface_.message = [this](UINT m, WPARAM w, LPARAM l, LRESULT& r) { return Message(m, w, l, r); };
     surface_.onDismiss = [this] { Close(); };
+    field_.onChanged = [this] { QueryChanged(); };
     iconThread_ = std::thread([this, ui = surface_.Hwnd()] { IconWorker(ui); });
 }
 
@@ -113,6 +118,7 @@ Spotlight::~Spotlight()
         iconJobs_.clear();
         iconResults_.clear();
         revealJobs_.clear();
+        recentAddJobs_.clear();
     }
     iconCv_.notify_all();
     if (iconThread_.joinable())
@@ -132,11 +138,8 @@ void Spotlight::Open(RECT work, HWND previous)
     KillTimer(surface_.Hwnd(), kCloseTimer);
     closing_ = false;
     previous_ = previous;
-    query_.clear();
-    selection_ = {};
-    textScroll_ = 0;
-    pendingHigh_ = 0;
-    composition_.clear();
+    field_.SetPlaceholder(Tr(L"Spotlight Search"), false);
+    field_.Reset();
     wslInstalled_ = filesearch::WslInstalled();
     results_ = {};
     headerActionRects_.clear();
@@ -144,8 +147,6 @@ void Spotlight::Open(RECT work, HWND previous)
     content_ = {};
     scopeHover_ = sourceHover_ = -1;
     hover_ = headerActionHover_ = -1;
-    clearRect_.reset();
-    clearHover_ = false;
     scroll_ = scrollTarget_ = 0;
     scrollActiveUntil_ = 0;
     scrollHover_ = scrollDragging_ = false;
@@ -165,20 +166,19 @@ void Spotlight::Open(RECT work, HWND previous)
     const RECT rect{cx - halfW, top, cx + halfW, top + std::lround(maxH_ * s)};
     surface_.SetRadius(std::max(radius_, design::kRadiusXl));
     Publish();
-    surface_.Show(rect, true, POINT{cx, top + std::lround(spotlight::kFieldH * s / 2)});
-    // From the shortcut the keys belong to the app in front: borrow its input to take them.
+    field_.SetFocused(true);
+    // Activate once, after attaching to the foreground input queue. Activating in
+    // Show first can deliver WA_INACTIVE during the attach and close the search.
+    surface_.Show(rect, false, POINT{cx, top + std::lround(spotlight::kFieldH * s / 2)});
     if (const HWND fg = GetForegroundWindow(); fg != surface_.Hwnd()) {
         ForegroundAttach attach(fg);
         SetForegroundWindow(surface_.Hwnd());
         SetFocus(surface_.Hwnd());
     }
-    opened_ = true;
     if (mouseWatcherToken_ <= 0)
         mouseWatcherToken_ = KeyboardHook::Instance().AddMouseDownWatcher(surface_.Hwnd(), kOutsideClickMsg);
-    if (const UINT blink = GetCaretBlinkTime(); blink != INFINITE)
-        SetTimer(surface_.Hwnd(), kCaretTimer, std::max(1u, blink), nullptr);
     lastPaint_ = ClockMs();
-    PlaceIme();
+    field_.PlaceIme();
     catalog_.Refresh();
     if (!fileSearch_) {
         fileSearch_ = std::make_unique<filesearch::FileSearch>(surface_.Hwnd(), kFilesMsg);
@@ -199,10 +199,9 @@ void Spotlight::Close()
         if (GetCapture() == surface_.Hwnd())
             ReleaseCapture();
     }
-    KillTimer(surface_.Hwnd(), kCaretTimer);
     KillTimer(surface_.Hwnd(), kQueryTimer);
     KillTimer(surface_.Hwnd(), kScrollFadeTimer);
-    composition_.clear();
+    field_.SetFocused(false);
     fileQuery_ = 0; // a late answer is dropped
     // Drop work for the closed list. Explicit "show in folder" requests still run.
     {
@@ -211,6 +210,13 @@ void Spotlight::Close()
         iconResults_.clear();
     }
     fileIcons_.clear();
+    // Hand the keyboard back before the fade hides our foreground window.
+    const HWND fg = GetForegroundWindow();
+    if ((!fg || fg == surface_.Hwnd()) && IsWindow(previous_)) {
+        ForegroundAttach attach(previous_);
+        SetForegroundWindow(previous_);
+    }
+    previous_ = nullptr;
     surface_.Hide(true);
     SetTimer(surface_.Hwnd(), kCloseTimer, 260, nullptr);
 }
@@ -225,12 +231,6 @@ void Spotlight::Finish()
     sourceRects_ = {};
     sourceHover_ = -1;
     content_ = {};
-    if (previous_ && IsWindow(previous_)) {
-        const HWND fg = GetForegroundWindow();
-        if (!fg || fg == surface_.Hwnd())
-            SetForegroundWindow(previous_);
-    }
-    previous_ = nullptr;
 }
 
 void Spotlight::SetIncludeWsl(bool on)
@@ -248,7 +248,7 @@ void Spotlight::Refresh()
 {
     if (!Visible() || closing_)
         return;
-    if (!query_.empty()) {
+    if (!field_.Text().empty()) {
         const auto index = catalog_.StartIndex();
         results_.RefreshCatalog(*index, SearchContext(results_.Query(), results_.GetScope(), results_.GetSource()));
         ResultsChanged();
@@ -257,19 +257,6 @@ void Spotlight::Refresh()
 }
 
 // ---- Searching ----
-
-void Spotlight::ReplaceSelection(std::wstring_view value)
-{
-    selection_.Replace(query_, value, kMaxQuery);
-    QueryChanged();
-}
-
-void Spotlight::ClearQuery()
-{
-    selection_ = {};
-    query_.clear();
-    QueryChanged();
-}
 
 bool Spotlight::FilterShown() const { return results_.GetScope() == Scope::Files && wslInstalled_ && includeWsl_; }
 
@@ -317,14 +304,16 @@ void Spotlight::QueryChanged(Scope scope, Source source)
     scroll_ = scrollTarget_ = 0;
     hover_ = headerActionHover_ = -1;
     fileQuery_ = 0;
+    const std::wstring& query = field_.Text();
     const auto index = catalog_.StartIndex();
-    results_.SetQuery(query_, scope, *index, SearchContext(query_, scope, source), source);
+    results_.SetQuery(query, scope, *index, SearchContext(query, scope, source), source);
     ResultsChanged();
+    field_.SetPlaceholder(Tr(scope == Scope::All ? L"Spotlight Search" : kScopeHints[size_t(scope) - 1]), false);
     KillTimer(surface_.Hwnd(), kQueryTimer);
-    if (fileSearch_ && !query_.empty())
+    if (fileSearch_ && !query.empty())
         SetTimer(surface_.Hwnd(), kQueryTimer, kQueryDelayMs, nullptr);
     surface_.Invalidate();
-    PlaceIme();
+    field_.PlaceIme();
 }
 
 void Spotlight::AskFiles()
@@ -384,6 +373,8 @@ void Spotlight::OpenRow(int row, bool reveal)
         if (reveal) {
             QueueReveal(r.path);
         } else {
+            if (r.kind == Kind::File)
+                QueueRecentAdd(r.path);
             LaunchRequest req;
             req.target = r.path;
             req.verb = L"open";
@@ -395,11 +386,11 @@ void Spotlight::OpenRow(int row, bool reveal)
         if (onEnhance)
             onEnhance();
         break;
-    case Kind::Answer: CopyText(r.title); break;
+    case Kind::Answer: kit::CopyClipboardText(surface_.Hwnd(), r.title); break;
     case Kind::ShowAll: {
         // File Explorer's search, for the same words.
         LaunchRequest req;
-        req.target = ExplorerSearch(query_);
+        req.target = ExplorerSearch(field_.Text());
         req.verb = L"open";
         req.kind = LaunchTargetKind::Uri;
         req.privilege = LaunchPrivilege::ShellDefault;
@@ -410,28 +401,6 @@ void Spotlight::OpenRow(int row, bool reveal)
     Close();
 }
 
-bool Spotlight::CopyText(const std::wstring& value)
-{
-    if (!OpenClipboard(surface_.Hwnd()))
-        return false;
-    bool copied = false;
-    EmptyClipboard();
-    const size_t bytes = (value.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
-        if (void* p = GlobalLock(mem)) {
-            memcpy(p, value.c_str(), bytes);
-            GlobalUnlock(mem);
-            copied = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
-            if (!copied)
-                GlobalFree(mem);
-        } else {
-            GlobalFree(mem);
-        }
-    }
-    CloseClipboard();
-    return copied;
-}
-
 // ---- Scopes ----
 
 void Spotlight::SetScope(Scope scope) { QueryChanged(results_.GetScope() == scope ? Scope::All : scope, Source::All); }
@@ -440,13 +409,13 @@ void Spotlight::SetSource(Source source)
 {
     if (source == results_.EffectiveSource())
         return;
-    if (source != Source::Wsl && query_.size() >= 4 && _wcsnicmp(query_.c_str(), L"wsl:", 4) == 0) {
+    const std::wstring& query = field_.Text();
+    if (source != Source::Wsl && query.size() >= 4 && _wcsnicmp(query.c_str(), L"wsl:", 4) == 0) {
         size_t pos = 4;
-        while (pos < query_.size() && query_[pos] == L' ')
+        while (pos < query.size() && query[pos] == L' ')
             ++pos;
-        query_.erase(0, pos);
-        selection_ = {query_.size(), query_.size()};
-        textScroll_ = 0;
+        const std::wstring trimmed = query.substr(pos);
+        field_.SetText(trimmed, true);
     }
     QueryChanged(results_.GetScope(), source);
 }
@@ -479,14 +448,6 @@ int Spotlight::SourceAt(POINT pt) const
             return i;
     }
     return -1;
-}
-
-bool Spotlight::OnClear(POINT pt) const
-{
-    if (!clearRect_)
-        return false;
-    const float s = surface_.Scale(), x = float(pt.x) / s, y = float(pt.y) / s;
-    return x >= clearRect_->left - 4 && x < clearRect_->right + 4 && y >= clearRect_->top - 4 && y < clearRect_->bottom + 4;
 }
 
 // The three round buttons, macOS's: a plate under the pointer, the one chosen filled with the accent.
@@ -672,6 +633,19 @@ void Spotlight::QueueReveal(std::wstring path)
     iconCv_.notify_one();
 }
 
+void Spotlight::QueueRecentAdd(std::wstring path)
+{
+    if (path.empty())
+        return;
+    {
+        std::lock_guard g(iconMu_);
+        if (iconStop_)
+            return;
+        recentAddJobs_.push_back(std::move(path));
+    }
+    iconCv_.notify_one();
+}
+
 void Spotlight::OnIconsReady()
 {
     std::deque<IconRead> ready;
@@ -697,17 +671,23 @@ void Spotlight::IconWorker(HWND ui)
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     for (;;) {
         std::wstring revealPath;
+        std::wstring recentAddPath;
         IconJob job;
         bool hasReveal = false;
+        bool hasRecentAdd = false;
         {
             std::unique_lock lock(iconMu_);
-            iconCv_.wait(lock, [this] { return iconStop_ || !revealJobs_.empty() || !iconJobs_.empty(); });
+            iconCv_.wait(lock, [this] { return iconStop_ || !revealJobs_.empty() || !recentAddJobs_.empty() || !iconJobs_.empty(); });
             if (iconStop_)
                 break;
             if (!revealJobs_.empty()) {
                 revealPath = std::move(revealJobs_.front());
                 revealJobs_.pop_front();
                 hasReveal = true;
+            } else if (!recentAddJobs_.empty()) {
+                recentAddPath = std::move(recentAddJobs_.front());
+                recentAddJobs_.pop_front();
+                hasRecentAdd = true;
             } else {
                 job = std::move(iconJobs_.front());
                 iconJobs_.pop_front();
@@ -715,6 +695,10 @@ void Spotlight::IconWorker(HWND ui)
         }
         if (hasReveal) {
             Reveal(revealPath);
+            continue;
+        }
+        if (hasRecentAdd) {
+            recent::Add(recentAddPath);
             continue;
         }
         IconRead read{std::move(job.path), job.px, {}};

@@ -23,6 +23,7 @@
 #include "ui/spotlight_layout.h"
 #include "ui/spotlight_results.h"
 #include "ui/surface.h"
+#include "ui/text_field.h"
 
 #include <windows.h>
 
@@ -66,7 +67,6 @@ public:
 
 private:
 // Paint and input constants (DIP); panel/list geometry lives in ui/spotlight_layout.h.
-    static constexpr float kTextX = design::kControlFieldIconInsetLarge + design::kIconMdBox + design::kControlFieldTextGapLarge;
     static constexpr float kIcon = design::kIconLgBox;
     static constexpr float kFromTop = 0.14f; // of the work area, where the field sits
     static constexpr UINT kQueryDelayMs = 40; // the files are asked once the typing pauses this long
@@ -109,18 +109,13 @@ private:
     void PaintIcon(Canvas& c, const Theme& t, const Result& r, D2D1_RECT_F at);
     void PaintRowBody(Canvas& c, const Theme& t, const Result& r, D2D1_RECT_F at, D2D1_COLOR_F ink, D2D1_COLOR_F sub, bool picked);
     bool Message(UINT m, WPARAM w, LPARAM l, LRESULT& result);
+    bool MouseMessage(UINT m, WPARAM w, LPARAM l, POINT pt, LRESULT& result);
     bool OnTimer(WPARAM id);
     void OnMouseMove(POINT pt);
     void OnMouseDown(POINT pt);
-    bool ImeMessage(UINT m, WPARAM w, LPARAM l, LRESULT& result);
     bool Key(WPARAM key);
-    void Type(wchar_t ch);
-    void ClearQuery();
     void QueryChanged();
     void QueryChanged(Scope scope, Source source);
-    void ReplaceSelection(std::wstring_view value);
-    bool EditKey(WPARAM key, bool ctrl);
-    void DeleteText(bool forward);
     spotlight::Context SearchContext(std::wstring_view query, Scope scope, Source source) const;
     void ResultsChanged(bool noteScroll = false);
     void AskFiles();
@@ -130,10 +125,8 @@ private:
     D2D1_RECT_F ScopeButton(int i) const; // i: Apps, Files, Settings less one
     int ScopeAt(POINT pt) const;
     int SourceAt(POINT pt) const;
-    bool OnClear(POINT pt) const;
     void PaintScopes(Canvas& c, const Theme& t);
     void PaintSources(Canvas& c, const Theme& t);
-    bool CopyText(const std::wstring& value);
     void OnFiles(uint32_t id);
     void ToggleSection(uint8_t section);
     int HeaderActionAt(POINT pt) const;
@@ -152,15 +145,16 @@ private:
     bool OnReveal(POINT pt, int row) const;
     void OutsideMouseDown(POINT screen);
     void Finish();
-    void PlaceIme();
     void Publish(); // the glass's shape and the window's region, at the height shown
     void IconWorker(HWND ui);
     void WantIcon(const std::wstring& path);
     void OnIconsReady();
     void QueueReveal(std::wstring path);
+    void QueueRecentAdd(std::wstring path);
 
     Surface surface_;
     AppCatalog& catalog_;
+    kit::TextField field_;
     HWND previous_ = nullptr;
     float radius_ = 24, w_ = 0, maxH_ = 0, maxListH_ = 600;
     float shownH_ = 0;      // the glass's height, following TargetHeight
@@ -168,15 +162,8 @@ private:
     std::unique_ptr<filesearch::FileSearch> fileSearch_; // started at the first opening
     uint32_t fileQuery_ = 0;                             // the search whose answer is wanted
     bool includeWsl_ = true, wslInstalled_ = false;
-    bool closing_ = false, opened_ = false;
+    bool closing_ = false;
     ULONGLONG lastClosed_ = 0;
-    std::wstring query_, composition_;
-    TextSelection selection_;
-    wchar_t pendingHigh_ = 0;
-    float textOrigin_ = 0, textScroll_ = 0;
-    float caretX_ = 0;
-    std::optional<D2D1_RECT_F> clearRect_;
-    bool clearHover_ = false;
     spotlight::Results results_;
     spotlight::ContentLayout content_;
     std::vector<D2D1_RECT_F> headerActionRects_;
@@ -201,6 +188,7 @@ private:
     std::deque<IconJob> iconJobs_;
     std::deque<IconRead> iconResults_;
     std::deque<std::wstring> revealJobs_;
+    std::deque<std::wstring> recentAddJobs_;
     bool iconStop_ = false;
     std::thread iconThread_;
 };

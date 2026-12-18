@@ -232,7 +232,7 @@ void StartMenu::Open(RECT bar, RECT logo, HWND previous)
     pressed_.clear();
     powerOpen_ = false;
     powerGrow_ = powerV_ = 0;
-    power_ = {{Icon::Moon, Tr(L"Sleep"), PowerAction::Sleep}};
+    power_ = {{Icon::Zzz, Tr(L"Sleep"), PowerAction::Sleep}};
     if (const HibernateMenuOption hiber = DescribeHibernateMenu(QueryHibernateCapability()); hiber.visible)
         power_.push_back({Icon::Clock, hiber.label, PowerAction::Hibernate});
     power_.push_back({Icon::RotateClockwise, Tr(L"Restart"), PowerAction::Restart});

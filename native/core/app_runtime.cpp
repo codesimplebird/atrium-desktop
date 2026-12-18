@@ -147,6 +147,28 @@ void MakeExtras(HINSTANCE instance)
 {
     g_app.extras = std::make_unique<ExtrasHost>(instance, *g_app.catalog, [](const std::function<void(Bar&)>& each) { ForBars(each); });
     g_app.extras->onPanelsChanged = [] { g_app.notes->PanelsChanged(); };
+    g_app.extras->clearOfBars = [](HMONITOR monitor, RECT area) {
+        // The taskbars float over the work area and a menu bar need not reserve it: each bar on the display is kept clear of.
+        const auto clear = [&](RECT r, BarEdge edge) {
+            if (IsRectEmpty(&r))
+                return;
+            switch (edge) {
+            case BarEdge::Bottom: area.bottom = std::min(area.bottom, r.top); break;
+            case BarEdge::Top: area.top = std::max(area.top, r.bottom); break;
+            case BarEdge::Left: area.left = std::max(area.left, r.right); break;
+            case BarEdge::Right: area.right = std::min(area.right, r.left); break;
+            }
+        };
+        ForBars([&](Bar& bar) {
+            if (bar.Monitor() == monitor && bar.Visible())
+                clear(bar.BarRect(), bar.Edge());
+        });
+        ForMenuBars([&](MenuBar& bar) {
+            if (bar.Monitor() == monitor)
+                clear(bar.BarRect(), BarEdge::Top);
+        });
+        return area;
+    };
     g_app.extras->onOpenSettings = [](const wchar_t* page) {
         if (g_app.widgets)
             g_app.widgets->ClearAddTarget();

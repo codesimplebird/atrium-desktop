@@ -117,6 +117,10 @@ struct Settings {
     bool sidebarRecent = true;
     bool sidebarShelf = true;
     std::wstring sidebarShortcut = L"ctrl+alt+v"; // ctrl+alt+v | alt+v | off
+    std::wstring sidebarClipboardSource = L"system"; // system (Win+V history) | atrium (recorded by Atrium)
+    std::wstring sidebarClipboardLimit = L"200";     // 100 | 200 | 500 | 1000: the Atrium clipboard's entries
+    bool sidebarClipboardPaused = false;             // the Atrium clipboard records nothing while paused
+    std::wstring sidebarRecentLimit = L"100";        // 50 | 100 | 200
     bool showNowPlaying = true;      // the now-playing entry (visible while a player has a media session)
     bool nowPlayingShowPaused = true;
     std::wstring nowPlayingMotion = L"normal"; // off | subtle | normal | vivid

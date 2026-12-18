@@ -12,7 +12,7 @@ The masters are the SVGs in `assets/icons/`, maintained by Atrium. They start fr
 
 ## Style
 
-- **Outline.** Icons are lines of even weight, unfilled. Solid shapes only show a state such as “on” or “saved” (`heart-filled`, `record`), and always have an outline counterpart.
+- **Outline.** Icons are lines of even weight, unfilled. Solid shapes only show a state such as “saved”, named with `-filled` beside their outline counterpart (`heart-filled`); a symbol lines cannot draw (`record`) says why in its master.
 - **Geometric.** Built from straight lines, circles and rounded rectangles, with rounded corners and round line ends. No perspective, shadows, gradients or decorative detail.
 - **One metaphor.** Each icon draws one thing. A modifier (off, forbidden, error) is a small mark at the lower right, never a second subject.
 - **Equal weight.** Icons of different shapes look the same size in the same box, because they are fitted to keylines (next section) rather than to the box.
@@ -55,7 +55,7 @@ No sizes between the steps; icons are never stretched or rotated (except a discl
 ## Names
 
 - Lowercase English words joined by hyphens, keeping Tabler's names: `folder-open`, `device-desktop`.
-- Variants take a suffix: `-off` (off or forbidden, e.g. `bell-off`), `-filled` (a solid state, e.g. `heart-filled`), `-x` (a fault, e.g. `device-desktop-x`); a number marks levels of the same thing (`volume-1`, `volume-2`).
+- Variants take a suffix: `-off` (off, forbidden or missing, e.g. `bell-off`, `world-off`), `-filled` (a solid state, e.g. `heart-filled`); a number marks levels of the same thing (`volume-1`, `volume-2`).
 - Code uses the generated names: `Icon::FolderOpen` natively, `Icon.FolderOpen` or `Icon="FolderOpen"` in the settings app.
 
 ## Meanings
@@ -70,14 +70,16 @@ This table is the one mapping between icons and meanings. New interfaces look he
 | `check` | Confirm, selected |
 | `plus` | Add |
 | `minus` | Minimize (Stage Manager illustrations) |
+| `square` | Maximize (Stage Manager illustrations) |
 | `pencil` | Edit, rename |
 | `trash` | Delete |
 | `pin` | Pin |
 | `search` | Search |
-| `refresh` | Sync, read again |
+| `refresh` | Sync, read again, rescan |
 | `rotate-clockwise` | Restart |
+| `zzz` | Sleep |
 | `power` | Power |
-| `lock` | Lock |
+| `lock` | Lock, needs a credential (a secured Wi‑Fi network) |
 | `eye` / `eye-off` | Show / hide content (passwords, desktop icons) |
 | `settings` | Settings |
 | `dots` | More |
@@ -130,11 +132,13 @@ This table is the one mapping between icons and meanings. New interfaces look he
 | `headphones` | Headphones |
 | `keyboard` | Keyboard, input method |
 | `mouse` | Mouse |
+| `ballpen` | Pen |
 | `usb` | USB drive, removable device |
 | `bluetooth` | Bluetooth |
 | `ethernet` | Wired network |
 | `access-point` | Mobile hotspot |
-| `world` | Network, internet |
+| `world` | Network, internet, a browser (sample app) |
+| `world-off` | No network |
 | `plane` | Airplane mode |
 | `bolt` | Charging |
 | `volume` / `volume-2` / `volume-1` / `volume-3` | Volume high / medium / low / muted |
@@ -164,24 +168,21 @@ This table is the one mapping between icons and meanings. New interfaces look he
 
 ### Illustrations
 
-Only used as sample apps in the settings app's scene previews, never for a feature: `camera`, `map-pin`, `shopping-bag`, `terminal-2`, `square`.
+Only used as sample apps in the settings app's scene previews, never for a feature:
 
-### To be unified
-
-These uses break “one meaning, one icon” and are corrected when the interfaces involved are next changed:
-
-| Now | Becomes |
+| Icon | Sample |
 | --- | --- |
-| `moon` is both Dark mode (Control Center) and Sleep (the Start menu's power) | Sleep uses `zzz` |
-| With no network, the Start menu uses `device-desktop-x` while widgets and weather use `world` | Both use `world-off` |
-| `rotate-clockwise` is both Restart and Control Center's rescan | Rescan uses `refresh` |
-| `pencil` is both Edit and a Bluetooth pen | The pen uses `ballpen` |
-| `lock` is both Lock (Start menu) and a secured Wi‑Fi network | Kept: both mean “needs a credential” |
+| `camera` | Camera |
+| `map-pin` | Maps |
+| `shopping-bag` | Store |
+| `terminal-2` | Terminal |
 
 ## Adding an icon
 
 1. Look the meaning up in the table above; if an icon already has it, use that icon.
-2. Otherwise take the closest outline icon from Tabler Icons and check it against the grid, keylines and stroke here; edit the SVG where it needs adjusting.
+2. Otherwise take the closest outline icon from Tabler Icons and check it against the grid, keylines and stroke here; edit the SVG where it needs adjusting and say what changed in an `<!-- Atrium: … -->` comment at its top.
 3. Put the SVG in `assets/icons/`, named by the rules above.
 4. Run `python3 tools/generate-icons.py`; it updates the path data for both code bases and the overview on this page.
-5. Add the meaning to the table and commit it with the icon.
+5. Add the meaning to both tables (Chinese and English) and commit it with the icon.
+
+`tools/lint.ps1` checks that every master is in both tables and every table entry has a master; that masters are on the 24 grid, outline icons stroked 2 with round caps and joins, and solid ones named `-filled` or explained in an `Atrium:` comment; that the generated code matches the masters; and that every icon named in code exists.
