@@ -13,11 +13,17 @@ namespace atrium {
 
 void Bar::CaptureForegroundForKey(const std::wstring& key)
 {
-    if (key != kStartKey && key != kNotifyKey && key != kLaunchpadKey && key != kSpotlightKey)
+    if (key != kStartKey && key != kNotifyKey && key != kLaunchpadKey && key != kSpotlightKey && key != kLayoutKey)
         return;
-    previousForeground_ = GetForegroundWindow();
-    if (previousForeground_ == input_ || previousForeground_ == visual_)
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || foreground == input_ || foreground == visual_) {
         previousForeground_ = nullptr;
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid != GetCurrentProcessId())
+        previousForeground_ = foreground; // a menu or panel of ours in front is not the window to come back to
 }
 
 void Bar::HandleTouchDown(HWND h, uint32_t id, POINT pt, ULONGLONG now)

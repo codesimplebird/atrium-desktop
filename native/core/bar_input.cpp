@@ -53,6 +53,13 @@ bool IsPopupBarEntry(const std::wstring& hit)
            hit == kStacksKey || hit == kMusicKey || hit == kMoreKey || hit == kLayoutKey;
 }
 
+bool IsOwnProcessWindow(HWND window)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    return pid == GetCurrentProcessId();
+}
+
 // The Windows 11 network flyout keeps foreground ownership even after MA_ACTIVATE
 // (#488). Ask its focused XAML child to dismiss on press, before the release
 // switches apps. Never send Escape to the global input queue.
@@ -104,9 +111,13 @@ LRESULT Bar::HandleMouseActivate(HWND h, LPARAM l)
     cur = LayoutPoint(cur);
     const std::wstring hit = HitTest(cur);
     if (HIWORD(l) == WM_LBUTTONDOWN && IsPopupBarEntry(hit)) {
-        previousForeground_ = GetForegroundWindow();
-        if (previousForeground_ == input_ || previousForeground_ == visual_)
+        const HWND foreground = GetForegroundWindow();
+        if (foreground == input_ || foreground == visual_) {
             previousForeground_ = nullptr;
+        } else if (foreground && !IsOwnProcessWindow(foreground)) {
+            // A menu or panel of ours in front is not the window to come back to: keep the app before it.
+            previousForeground_ = foreground;
+        }
         return MA_ACTIVATE;
     }
     // A normal foreground app must retain focus until the click decides whether to minimize it.

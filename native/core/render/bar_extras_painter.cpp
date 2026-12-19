@@ -114,7 +114,7 @@ void BarExtrasPainter::DrawLaunchpad(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID
     const int sQ = int(std::lround(s * 8.f)), strokeQ = int(std::lround(stroke * 8.f));
     if (!launchpadPath_ || launchpadSQ_ != sQ || launchpadStrokeQ_ != strokeQ) {
         const float cachedS = float(sQ) / 8.f, cachedStroke = float(strokeQ) / 8.f;
-        const float gap = cachedS * 0.12f, pane = (cachedS - gap) / 2, round = pane * 0.32f - cachedStroke / 2;
+        const float gap = cachedS * 0.12f, pane = (cachedS - gap) / 2, round = std::max(0.f, pane * 0.32f - cachedStroke / 2);
         winrt::com_ptr<ID2D1PathGeometry> path;
         winrt::com_ptr<ID2D1GeometrySink> sink;
         if (FAILED(factory->CreatePathGeometry(path.put())) || FAILED(path->Open(sink.put())))

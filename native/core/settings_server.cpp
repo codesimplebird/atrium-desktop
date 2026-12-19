@@ -323,7 +323,7 @@ std::string SettingsServer::HandleAddWidget(const json::JsonObject& o)
         return Reply(L"error", L"unknown widget kind");
     DWORD_PTR added = 0;
     if (!SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added))
-        return Reply(L"error", L"the settings window did not answer");
+        return Reply(L"error", L"Atrium did not answer");
     return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
 }
 

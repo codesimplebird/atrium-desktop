@@ -296,6 +296,11 @@ namespace {
 
 // The entries of the input method's layout list, above the ids of the layouts themselves.
 constexpr int kLayoutFirst = 0x4C00, kLayoutSettings = 0x4CFF;
+constexpr size_t kMaxLayoutEntries = size_t(kLayoutSettings - kLayoutFirst);
+
+// When the layout menu last closed: the click that dismisses a menu takes the bar's foreground
+// first, so the menu is already closed when the click arrives; it must not open again then.
+uint64_t g_layoutMenuClosedAt = 0;
 
 // The window a pick in the layout menu belongs to: the one that had the foreground before the
 // click brought the bar forward, never one of our own (the bar, an open menu).
@@ -317,7 +322,11 @@ void ShowLayoutMenu(RECT anchor)
 {
     if (!g_app.menu || !g_app.activeBar)
         return;
-    const std::vector<InputMethod> methods = InstalledInputMethods();
+    if (g_layoutMenuClosedAt && GetTickCount64() - g_layoutMenuClosedAt < 400)
+        return;
+    std::vector<InputMethod> methods = InstalledInputMethods();
+    if (methods.size() > kMaxLayoutEntries)
+        methods.resize(kMaxLayoutEntries); // their ids must stay below kLayoutSettings
     if (methods.empty())
         return;
     // The menu itself takes the foreground while it is up, so both reading the current entry and
@@ -336,15 +345,18 @@ void ShowLayoutMenu(RECT anchor)
     entries.push_back({});
     entries.push_back({Tr(L"More keyboard settings…"), kLayoutSettings});
     const Bar& bar = *g_app.activeBar;
-    g_app.menu->Open(std::move(entries), PopupAnchor(bar.BarRect(), anchor), BarMenuPlace(bar, true), [methods, target](int id) {
-        if (id == kLayoutSettings) {
-            LaunchShellAsync(L"open", L"ms-settings:keyboard");
-            return;
-        }
-        const size_t index = size_t(id - kLayoutFirst);
-        if (index < methods.size())
-            ActivateInputMethod(methods[index], target);
-    });
+    g_app.menu->Open(
+        std::move(entries), PopupAnchor(bar.BarRect(), anchor), BarMenuPlace(bar, true),
+        [methods, target](int id) {
+            if (id == kLayoutSettings) {
+                LaunchShellAsync(L"open", L"ms-settings:keyboard");
+                return;
+            }
+            const size_t index = size_t(id - kLayoutFirst);
+            if (index < methods.size())
+                ActivateInputMethod(methods[index], target);
+        },
+        [] { g_layoutMenuClosedAt = GetTickCount64(); });
 }
 
 void CALLBACK GameProcessExited(PVOID context, BOOLEAN)

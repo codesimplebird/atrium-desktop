@@ -353,6 +353,7 @@ void GenieMinimize::Shutdown()
     primedPicture_ = 0;
     KillTimer(surface_.Hwnd(), kWatchTimer);
     KillTimer(surface_.Hwnd(), kIdleTimer);
+    pendingWaited_ = true; // shutting down: never hold a pending minimize for another capture
     RunPending();
     Release(held_, !held_ || !(skip_ && skip_(held_)));
 
@@ -730,6 +731,10 @@ void GenieMinimize::RunPending()
     KillTimer(surface_.Hwnd(), kFreshTimer);
     if (!pending_)
         return;
+    // A capture that finished just as the timer fired is already in done_, while the message that
+    // would store it is still queued: take it now, or its picture is judged missing and dropped.
+    for (WindowSnapshots::Result& result : snapshots_.Take())
+        CachePicture(result);
     const HWND window = pending_;
     const std::optional<CachedPictureHit> hit = LookupCachedPicture(window);
     const std::optional<RECT> to = target_ ? target_(window) : std::nullopt;

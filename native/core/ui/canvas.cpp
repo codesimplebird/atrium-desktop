@@ -308,11 +308,9 @@ void Canvas::Polygon(std::span<const D2D1_POINT_2F> points, D2D1_COLOR_F c, floa
     d2d_->FillGeometry(path.get(), brush);
     if (round <= 0)
         return;
-    // Round corners: the outline stroked as wide as the rounding, with round joins.
-    winrt::com_ptr<ID2D1StrokeStyle> joins;
-    const auto props = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
-    if (SUCCEEDED(f->CreateStrokeStyle(props, nullptr, 0, joins.put())))
-        d2d_->DrawGeometry(path.get(), brush, 2 * round * scale, joins.get());
+    // Round corners: the outline stroked as wide as the rounding, with round joins (the shared style).
+    if (ID2D1StrokeStyle* joins = RoundStroke(d2d_, &s_.roundStroke_))
+        d2d_->DrawGeometry(path.get(), brush, 2 * round * scale, joins);
 }
 
 void Canvas::Arc(float cx, float cy, float radius, float a0, float a1, D2D1_COLOR_F c, float width)
