@@ -50,7 +50,7 @@ namespace {
 bool IsPopupBarEntry(const std::wstring& hit)
 {
     return hit == kStartKey || hit == kNotifyKey || hit == kLaunchpadKey || hit == kSpotlightKey || hit == kTrayKey || hit == kStatusKey || hit == kClockKey ||
-           hit == kStacksKey || hit == kMusicKey || hit == kMoreKey;
+           hit == kStacksKey || hit == kMusicKey || hit == kMoreKey || hit == kLayoutKey;
 }
 
 // The Windows 11 network flyout keeps foreground ownership even after MA_ACTIVATE

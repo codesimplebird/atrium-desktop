@@ -25,8 +25,8 @@ struct InputMethod {
 // order: 简体中文 lists 青简 and 搜狗, not "简体中文(中国大陆)".
 std::vector<InputMethod> InstalledInputMethods();
 
-// The one the foreground window types with, or nullptr when it is not in `methods`.
-const InputMethod* ActiveInputMethod(const std::vector<InputMethod>& methods);
+// The one `window` types with, or nullptr when it is not in `methods`.
+const InputMethod* ActiveInputMethod(const std::vector<InputMethod>& methods, HWND window);
 
 // What a loaded keyboard layout calls itself: its own text from the registry, else its language.
 std::wstring LayoutName(HKL hkl);
@@ -35,7 +35,8 @@ std::wstring LayoutName(HKL hkl);
 // on it (nullptr when none): a text service by its profile, a keyboard layout by its whole handle.
 const InputMethod* MatchingInputMethod(const std::vector<InputMethod>& methods, DWORD layout, const TF_INPUTPROCESSORPROFILE* activeProfile);
 
-// Switches the foreground window to `method`, as the input switcher does.
-void ActivateInputMethod(const InputMethod& method);
+// Switches `target` to `method`, as the input switcher does. The window, not the caller's foreground
+// at the time: the menu that picked the entry was in front then.
+void ActivateInputMethod(const InputMethod& method, HWND target);
 
 } // namespace atrium

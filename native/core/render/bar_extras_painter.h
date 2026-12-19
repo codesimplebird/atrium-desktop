@@ -4,6 +4,7 @@
 #pragma once
 
 #include "music_bars.h"
+#include "round_stroke.h"
 
 #include <d2d1_3.h>
 #include <winrt/base.h>
@@ -21,7 +22,6 @@ public:
     // The Windows logo, as four panes in Windows 11's light-to-deep blue.
     void DrawLogo(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, float opacity);
     // Launchpad: nine small apps, three by three, in outline, in the bar's ink.
-    // Launchpad: nine small apps, three by three, in outline, in the bar's ink.
     void DrawLaunchpad(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink);
     // Spotlight: a crisp magnifier in the bar's ink.
     void DrawSpotlight(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink);
@@ -35,8 +35,8 @@ private:
 
     winrt::com_ptr<ID2D1LinearGradientBrush> logoBlue_; // the logo's panes and their lit edge
     winrt::com_ptr<ID2D1SolidColorBrush> logoSheen_;
-    winrt::com_ptr<ID2D1StrokeStyle> roundCap_;
     winrt::com_ptr<ID2D1Factory> factory_;
+    RoundStrokeCache roundStroke_; // the Spotlight and folder outlines' round caps and joins
     winrt::com_ptr<ID2D1PathGeometry> launchpadPath_;
     int launchpadSQ_ = 0, launchpadStrokeQ_ = 0;
     winrt::com_ptr<ID2D1PathGeometry> stacksFolder_;

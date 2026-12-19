@@ -319,6 +319,14 @@ TEST(SettingsServerTest, MistypedMembersAreErrors)
         ASSERT_TRUE(Transact(client.handle, request, reply)) << text;
         EXPECT_EQ(reply.GetNamedString(L"op", L""), L"error") << text;
     }
+    // A count has to be a whole, non-negative number a pick id could be: no cast of an out-of-range double.
+    for (const wchar_t* text : {LR"({"op":"pick-result","id":-1})", LR"({"op":"pick-result","id":1.5})", LR"({"op":"pick-result","id":1e30})"}) {
+        ASSERT_TRUE(json::JsonObject::TryParse(text, request)) << text;
+        json::JsonObject reply{nullptr};
+        ASSERT_TRUE(Transact(client.handle, request, reply)) << text;
+        EXPECT_EQ(reply.GetNamedString(L"op", L""), L"error") << text;
+        EXPECT_EQ(reply.GetNamedString(L"message", L""), L"malformed request") << text << " is refused before any pick is looked up";
+    }
     request.SetNamedValue(L"op", json::JsonValue::CreateStringValue(L"get"));
     json::JsonObject state{nullptr};
     ASSERT_TRUE(Transact(client.handle, request, state)) << "the server answers after them";

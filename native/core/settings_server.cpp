@@ -12,6 +12,8 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 
+#include <cmath>
+
 namespace json = winrt::Windows::Data::Json;
 
 namespace atrium {
@@ -77,7 +79,11 @@ bool ReadNumber(const json::JsonObject& o, const wchar_t* name, uint64_t& out)
     const auto v = o.GetNamedValue(name);
     if (v.ValueType() != json::JsonValueType::Number)
         return false;
-    out = uint64_t(v.GetNumber());
+    // JSON numbers are doubles: a count is a whole, non-negative value below 2^64 (the cast is defined).
+    const double n = v.GetNumber();
+    if (!std::isfinite(n) || n < 0 || std::floor(n) != n || n >= 18446744073709551616.0)
+        return false;
+    out = uint64_t(n);
     return true;
 }
 
@@ -316,7 +322,8 @@ std::string SettingsServer::HandleAddWidget(const json::JsonObject& o)
     if (!DesktopWidgets::ParseNames(kind, size, widgetKind, widgetSize))
         return Reply(L"error", L"unknown widget kind");
     DWORD_PTR added = 0;
-    SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added);
+    if (!SendMessageTimeoutW(host_, WM_ATRIUM_ADD_WIDGET, WPARAM(widgetKind), LPARAM(widgetSize), SMTO_ABORTIFHUNG, 3000, &added))
+        return Reply(L"error", L"the settings window did not answer");
     return added ? Reply(L"ok") : Reply(L"error", L"no room for another widget");
 }
 

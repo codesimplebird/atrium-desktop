@@ -1602,7 +1602,7 @@
   "Kept on this PC with a limit you choose; text, images and files; not synced with Win+V.": "Seçtiğiniz bir sınırla bu bilgisayarda tutulur; metin, görüntü ve dosyalar; Win+V ile eşitlenmez.",
   "Space used: {0}": "Kullanılan alan: {0}",
   "Synced with Win+V. Up to 25 items; text and images up to 4 MB; no files.": "Win+V ile eşitlenir. En fazla 25 öğe; 4 MB'a kadar metin ve görüntüler; dosya yok.",
-    "Keyboard layout": "Klavye düzeni",
-    "More keyboard settings…": "Daha fazla klavye ayarı…"
+  "Keyboard layout": "Klavye düzeni",
+  "More keyboard settings…": "Daha fazla klavye ayarı…"
  }
 }

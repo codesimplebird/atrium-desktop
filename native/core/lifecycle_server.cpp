@@ -137,9 +137,12 @@ bool ParseLifecycleReply(const std::string& raw, LifecycleReply& out)
         out.pid = static_cast<DWORD>(o.GetNamedNumber(L"pid"));
     if (o.HasKey(L"canDeElevate") && o.GetNamedValue(L"canDeElevate").ValueType() == json::JsonValueType::Boolean)
         out.canDeElevate = o.GetNamedBoolean(L"canDeElevate");
-    out.privilegeMode = std::wstring(o.GetNamedString(L"privilegeMode", L""));
-    out.status = std::wstring(o.GetNamedString(L"status", L""));
-    out.error = std::wstring(o.GetNamedString(L"error", L""));
+    if (o.HasKey(L"privilegeMode") && o.GetNamedValue(L"privilegeMode").ValueType() == json::JsonValueType::String)
+        out.privilegeMode = std::wstring(o.GetNamedString(L"privilegeMode", L""));
+    if (o.HasKey(L"status") && o.GetNamedValue(L"status").ValueType() == json::JsonValueType::String)
+        out.status = std::wstring(o.GetNamedString(L"status", L""));
+    if (o.HasKey(L"error") && o.GetNamedValue(L"error").ValueType() == json::JsonValueType::String)
+        out.error = std::wstring(o.GetNamedString(L"error", L""));
     return true;
 }
 

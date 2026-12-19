@@ -1604,7 +1604,7 @@
   "Kept on this PC with a limit you choose; text, images and files; not synced with Win+V.": "保存在本机，条数上限可选，支持文字、图片和文件；与 Win+V 互不同步。",
   "Space used: {0}": "已占用 {0}",
   "Synced with Win+V. Up to 25 items; text and images up to 4 MB; no files.": "与 Win+V 同步。最多 25 条，支持文字和 4 MB 以内的图片，不支持文件。",
-    "Keyboard layout": "键盘布局",
-    "More keyboard settings…": "更多键盘设置…"
+  "Keyboard layout": "键盘布局",
+  "More keyboard settings…": "更多键盘设置…"
  }
 }

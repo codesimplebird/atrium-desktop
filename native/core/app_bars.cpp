@@ -297,14 +297,33 @@ namespace {
 // The entries of the input method's layout list, above the ids of the layouts themselves.
 constexpr int kLayoutFirst = 0x4C00, kLayoutSettings = 0x4CFF;
 
+// The window a pick in the layout menu belongs to: the one that had the foreground before the
+// click brought the bar forward, never one of our own (the bar, an open menu).
+HWND LayoutTargetWindow()
+{
+    HWND target = g_app.activeBar ? g_app.activeBar->PreviousForeground() : nullptr;
+    if (!target || !IsWindow(target))
+        target = GetForegroundWindow();
+    if (!target)
+        return nullptr;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(target, &pid);
+    return pid == GetCurrentProcessId() ? nullptr : target;
+}
+
 } // namespace
 
 void ShowLayoutMenu(RECT anchor)
 {
-    const std::vector<InputMethod> methods = InstalledInputMethods();
-    if (!g_app.menu || !g_app.activeBar || methods.empty())
+    if (!g_app.menu || !g_app.activeBar)
         return;
-    const InputMethod* current = ActiveInputMethod(methods);
+    const std::vector<InputMethod> methods = InstalledInputMethods();
+    if (methods.empty())
+        return;
+    // The menu itself takes the foreground while it is up, so both reading the current entry and
+    // switching are for the window the user was in before the click.
+    const HWND target = LayoutTargetWindow();
+    const InputMethod* current = ActiveInputMethod(methods, target);
     std::vector<MenuEntry> entries;
     entries.reserve(methods.size() + 2);
     for (size_t i = 0; i < methods.size(); ++i) {
@@ -316,15 +335,15 @@ void ShowLayoutMenu(RECT anchor)
     }
     entries.push_back({});
     entries.push_back({Tr(L"More keyboard settings…"), kLayoutSettings});
-    const POINT at{(anchor.left + anchor.right) / 2, anchor.top};
-    g_app.menu->Open(std::move(entries), at, BarMenuPlace(*g_app.activeBar, false), [methods](int id) {
+    const Bar& bar = *g_app.activeBar;
+    g_app.menu->Open(std::move(entries), PopupAnchor(bar.BarRect(), anchor), BarMenuPlace(bar, true), [methods, target](int id) {
         if (id == kLayoutSettings) {
             LaunchShellAsync(L"open", L"ms-settings:keyboard");
             return;
         }
         const size_t index = size_t(id - kLayoutFirst);
         if (index < methods.size())
-            ActivateInputMethod(methods[index]);
+            ActivateInputMethod(methods[index], target);
     });
 }
 

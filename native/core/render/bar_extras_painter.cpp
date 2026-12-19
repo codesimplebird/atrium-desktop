@@ -92,6 +92,7 @@ void BarExtrasPainter::SyncFactory(ID2D1Factory* factory)
     if (factory_.get() == factory)
         return;
     factory_.copy_from(factory);
+    roundStroke_.Clear();
     launchpadPath_ = nullptr;
     launchpadSQ_ = 0;
     launchpadStrokeQ_ = 0;
@@ -144,14 +145,6 @@ void BarExtrasPainter::DrawLaunchpad(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID
 
 void BarExtrasPainter::DrawSpotlight(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink)
 {
-    if (!roundCap_) {
-        winrt::com_ptr<ID2D1Factory> factory;
-        d2d->GetFactory(factory.put());
-        if (factory) {
-            const auto props = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
-            factory->CreateStrokeStyle(props, nullptr, 0, roundCap_.put());
-        }
-    }
     const D2D1_RECT_F box = Square(r, 0.76f);
     const float s = box.right - box.left;
     const float stroke = std::max(1.25f, s * 0.085f);
@@ -161,7 +154,7 @@ void BarExtrasPainter::DrawSpotlight(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID
     brush->SetColor(ink);
     d2d->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush, stroke);
     d2d->DrawLine(D2D1::Point2F(cx + radius * kInvSqrt2, cy + radius * kInvSqrt2), D2D1::Point2F(box.left + 0.90f * s, box.top + 0.90f * s), brush, stroke,
-                  roundCap_.get());
+                  RoundStroke(d2d, &roundStroke_));
 }
 
 void BarExtrasPainter::DrawMusic(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, const MusicBars& bars, ID2D1SolidColorBrush* brush, D2D1_COLOR_F ink)
@@ -223,7 +216,7 @@ void BarExtrasPainter::DrawStacks(ID2D1DeviceContext2* d2d, D2D1_RECT_F r, ID2D1
         stacksFolder_ = std::move(folder);
         stacksBehind_ = std::move(behind);
     }
-    ID2D1StrokeStyle* round = RoundStroke(d2d);
+    ID2D1StrokeStyle* round = RoundStroke(d2d, &roundStroke_);
     D2D1_MATRIX_3X2_F previous;
     d2d->GetTransform(&previous);
     d2d->SetTransform(D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation(box.left, box.top) * previous);

@@ -62,8 +62,13 @@ TEST(KeyboardLayoutsTest, ATextServiceIsMatchedByItsProfile)
     active.dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR;
     active.clsid = kService;
     active.guidProfile = kProfile;
+    active.langid = 0x0804;
     EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x08040804, &active), methods.data());
     EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x08040804, nullptr), nullptr) << "no active profile: nothing is checked";
+    active.langid = 0x0409;
+    EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x08040804, &active), nullptr)
+        << "a profile of another language than the window's layout is not the profile the window types with";
+    active.langid = 0x0804;
     active.guidProfile = {};
     EXPECT_EQ(atrium::MatchingInputMethod(methods, 0x08040804, &active), nullptr) << "another profile of the service is not it";
 }

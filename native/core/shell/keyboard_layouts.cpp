@@ -61,19 +61,23 @@ winrt::com_ptr<ITfInputProcessorProfileMgr> ProfileManager()
 }
 
 // The languages whose text services are worth asking for: those the session has layouts
-// for, and the user's and the system's own.
+// for. A language the user has not added is not offered, whatever its registered profiles are.
 std::vector<LANGID> CandidateLanguages(const std::vector<HKL>& layouts)
 {
     std::vector<LANGID> languages;
-    const auto add = [&](LANGID id) {
+    for (HKL hkl : layouts) {
+        const LANGID id = LOWORD(LayoutId(hkl));
         if (id && std::ranges::find(languages, id) == languages.end())
             languages.push_back(id);
-    };
-    for (HKL hkl : layouts)
-        add(LOWORD(LayoutId(hkl)));
-    add(GetUserDefaultUILanguage());
-    add(GetSystemDefaultUILanguage());
+    }
     return languages;
+}
+
+bool IsOwnWindow(HWND window)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    return pid == GetCurrentProcessId();
 }
 
 } // namespace
@@ -155,7 +159,10 @@ const InputMethod* MatchingInputMethod(const std::vector<InputMethod>& methods, 
 {
     for (const InputMethod& method : methods) {
         if (method.tsf) {
-            if (activeProfile && IsEqualCLSID(method.clsid, activeProfile->clsid) && IsEqualGUID(method.profile, activeProfile->guidProfile))
+            // A profile of another language than the window's layout is not the one it types with:
+            // the caller's active profile may be its own thread's, not the window's.
+            if (activeProfile && activeProfile->langid == LOWORD(layout) && IsEqualCLSID(method.clsid, activeProfile->clsid) &&
+                IsEqualGUID(method.profile, activeProfile->guidProfile))
                 return &method;
         } else if (method.hkl && LayoutId(method.hkl) == layout) {
             return &method;
@@ -172,12 +179,11 @@ const InputMethod* MatchingInputMethod(const std::vector<InputMethod>& methods, 
     return nullptr;
 }
 
-const InputMethod* ActiveInputMethod(const std::vector<InputMethod>& methods)
+const InputMethod* ActiveInputMethod(const std::vector<InputMethod>& methods, HWND window)
 {
-    const HWND foreground = GetForegroundWindow();
-    if (!foreground)
+    if (!window || !IsWindow(window))
         return nullptr;
-    const DWORD layout = LayoutId(GetKeyboardLayout(GetWindowThreadProcessId(foreground, nullptr)));
+    const DWORD layout = LayoutId(GetKeyboardLayout(GetWindowThreadProcessId(window, nullptr)));
     TF_INPUTPROCESSORPROFILE active{};
     const TF_INPUTPROCESSORPROFILE* activeProfile = nullptr;
     if (winrt::com_ptr<ITfInputProcessorProfileMgr> manager = ProfileManager()) {
@@ -187,13 +193,13 @@ const InputMethod* ActiveInputMethod(const std::vector<InputMethod>& methods)
     return MatchingInputMethod(methods, layout, activeProfile);
 }
 
-void ActivateInputMethod(const InputMethod& method)
+void ActivateInputMethod(const InputMethod& method, HWND target)
 {
-    const HWND foreground = GetForegroundWindow();
-    if (!foreground)
-        return;
+    // Only another process's window is a place to switch: a window of our own is the bar or the menu.
+    const HWND window = target && IsWindow(target) && !IsOwnWindow(target) ? target : nullptr;
     if (!method.tsf) {
-        PostMessageW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(method.hkl));
+        if (window)
+            PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(method.hkl));
         return;
     }
     // A text service has no keyboard layout to ask for: the profile is the switch, made
@@ -205,7 +211,8 @@ void ActivateInputMethod(const InputMethod& method)
             return;
         Log(L"layouts: activating a text service failed (0x%08X)", unsigned(hr));
     }
-    PostMessageW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(HKL_NEXT));
+    if (window)
+        PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, LPARAM(HKL_NEXT));
 }
 
 } // namespace atrium
